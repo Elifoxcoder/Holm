@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.16 – 2026-12-02
+
+### Added
+
+- **Hide the notch (off by default):** *Settings › General › Hide the notch* keeps the notch out of sight, its pop-outs too, and the mouse no longer opens it. Only the keyboard shortcut shows it open; the shortcut, Esc or a click elsewhere closes and hides it again. If the shortcut can't be registered (another app holds it), the notch stays visible so you're never locked out.
+- **Your own keyboard shortcut:** *Settings › General › Keyboard shortcut › Change…* records any combination of Ctrl, Alt, Shift or Win with a letter, digit, F1–F12 or Space (an F-key may stand alone), on Windows and Linux. Ctrl+H stays the default; a shortcut another app holds is refused and the old one kept.
+
 ## 2.5.15 – 2026-11-27
 
 ### Added

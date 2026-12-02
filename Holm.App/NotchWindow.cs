@@ -190,6 +190,7 @@ public sealed partial class NotchWindow : Window
         StartCapsLock();
         StartMediaKeys();
         StartHotKey();
+        if (SelfTestFolder == null) ApplyHideNotch(); // "Hide the notch": out of sight from the start
         StartScreenshots();
         StartUsb();
         StartVpn();

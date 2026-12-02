@@ -135,7 +135,7 @@ public sealed partial class NotchWindow
         };
         _island.PointerEntered += (_, e) =>
         {
-            if (_positionHeld) return;
+            if (_positionHeld || _settings.HideNotch) return; // hidden notch: only the shortcut opens it
             _collapseDelay.Stop();
             // An enter without the pointer having moved isn't one: see CloseFromInside.
             if (_stayClosed && Point.Distance(e.GetPosition(this), _closedAt) > 3) _stayClosed = false;
@@ -147,6 +147,7 @@ public sealed partial class NotchWindow
         {
             _prismRim?.ClearLight();
             if (_positionHeld || Environment.TickCount64 < _suppressPointerExitUntil) return;
+            if (_settings.HideNotch) return; // hidden notch: the mouse doesn't close it either, the shortcut does
             _expandDelay.Stop();
             SetHoverBoost(false);
             if (_hovered && !PinnedClockOpen) _collapseDelay.Start();
@@ -218,6 +219,7 @@ public sealed partial class NotchWindow
             ShowTool(Tool.None); // the next time it opens on home
         }
         ApplyState(animate: true);
+        if (!expand) HideAgainAfterCollapse(); // "Hide the notch": out of sight again once it has closed
         ShowPrivacy();
         // Access may have been granted in the system's settings since we last asked.
         if (expand && _settings.Messages && _notificationsRunning && _notifications.Access is not (NotificationAccess.Allowed or NotificationAccess.Unavailable))
