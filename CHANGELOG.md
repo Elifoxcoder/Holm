@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.17 – 2026-12-02
+
+### Fixed
+
+- **Hidden notch:** an old pop-out (*HolyNotch installed* after an update) no longer comes back over the closing notch; while the notch is hidden no pop-outs start at all.
+- **Smooth in and out:** the shortcut fades the hidden notch in as it opens and out as it closes, instead of switching it off at once.
+
 ## 2.5.16 – 2026-12-02
 
 ### Added

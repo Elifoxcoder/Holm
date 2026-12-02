@@ -51,7 +51,8 @@ public sealed partial class NotchWindow
         {
             if (_hiddenForFullscreen) return;
             _shownByShortcut = true;
-            ShowNotchWindow();
+            ClearPopOuts(); // nothing left over from before shows on the way in
+            ShowNotchWindow(fadeIn: true);
             SetExpanded(true);
             return;
         }
@@ -63,21 +64,63 @@ public sealed partial class NotchWindow
         else SetExpanded(true); // stays open until the shortcut again or the mouse comes and goes
     }
 
-    /// <summary>Called when the notch has just closed: a hidden notch goes out of sight again after its closing motion.</summary>
+    /// <summary>
+    /// Called when the notch has just closed: a hidden notch fades out while it shrinks, then goes out of sight. No
+    /// pop-out comes back on the way out (they were cleared, and none start while it's hidden).
+    /// </summary>
     void HideAgainAfterCollapse()
     {
         if (!_settings.HideNotch || !_shownByShortcut) return;
         _shownByShortcut = false;
-        DispatcherTimer.RunOnce(() => { if (HiddenByChoice && !_hovered) Hide(); }, TimeSpan.FromMilliseconds(380));
+        ClearPopOuts();
+        FadeWindow(to: 0, ms: 220, done: () =>
+        {
+            if (!HiddenByChoice || _hovered) { Opacity = 1; return; } // opened again meanwhile
+            Hide();
+            Opacity = 1; // ready for the next time, while out of sight
+        });
     }
 
-    void ShowNotchWindow()
+    /// <summary>Any peek or message on its way: gone, so it can't show over the opening or closing notch.</summary>
+    void ClearPopOuts()
     {
-        if (IsVisible) return;
+        _peekTimer.Stop();
+        _peekActive = false;
+        _peekMessage = false;
+    }
+
+    void ShowNotchWindow(bool fadeIn = false)
+    {
+        if (IsVisible) { if (fadeIn && Opacity < 1) FadeWindow(to: 1, ms: 160); return; }
+        if (fadeIn && _settings.Animations) Opacity = 0;
         Show();
         PositionWindow();
         if (TryGetPlatformHandle() is { } handle) _platform.MakeOverlay(handle.Handle);
         UpdateHitRegion(_shapeW, _shapeH, _shapeScale);
+        if (fadeIn) FadeWindow(to: 1, ms: 160);
+    }
+
+    DispatcherTimer? _fade;
+
+    /// <summary>The whole notch window fades (ease-out), alongside the notch's own spring; at once without animations.</summary>
+    void FadeWindow(double to, int ms, Action? done = null)
+    {
+        _fade?.Stop();
+        if (!_settings.Animations) { Opacity = to; done?.Invoke(); return; }
+        double from = Opacity;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var fade = _fade = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
+        fade.Tick += (_, _) =>
+        {
+            double t = Math.Min(1, clock.Elapsed.TotalMilliseconds / ms);
+            double eased = 1 - Math.Pow(1 - t, 3);
+            Opacity = from + (to - from) * eased;
+            if (t < 1) return;
+            fade.Stop();
+            if (_fade == fade) _fade = null;
+            done?.Invoke();
+        };
+        fade.Start();
     }
 
     /// <summary>Shows or hides the notch as "Hide the notch" says (at start, and when the switch or the shortcut changes).</summary>
@@ -87,10 +130,15 @@ public sealed partial class NotchWindow
         if (HiddenByChoice)
         {
             if (_hovered) SetExpanded(false);
-            _peekActive = false;
+            ClearPopOuts();
+            ApplyState(animate: false);
             Hide();
         }
-        else ShowNotchWindow();
+        else
+        {
+            Opacity = 1;
+            ShowNotchWindow();
+        }
     }
 
     void SetHotKey(bool on)

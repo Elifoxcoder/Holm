@@ -218,8 +218,9 @@ public sealed partial class NotchWindow
             SetClockView(false, animate: false);
             ShowTool(Tool.None); // the next time it opens on home
         }
+        // "Hide the notch": clear leftover pop-outs and start fading before the closing motion is laid out.
+        if (!expand) HideAgainAfterCollapse();
         ApplyState(animate: true);
-        if (!expand) HideAgainAfterCollapse(); // "Hide the notch": out of sight again once it has closed
         ShowPrivacy();
         // Access may have been granted in the system's settings since we last asked.
         if (expand && _settings.Messages && _notificationsRunning && _notifications.Access is not (NotificationAccess.Allowed or NotificationAccess.Unavailable))
