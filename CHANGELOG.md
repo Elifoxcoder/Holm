@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.18 – 2026-12-03
+
+### Added
+
+- **Weather city autosuggestions:** typing a city in the weather search now shows live matching places (with region and country via Open-Meteo geocoding), navigable with Up/Down + Enter or mouse click.
+
 ## 2.5.17 – 2026-12-02
 
 ### Fixed
