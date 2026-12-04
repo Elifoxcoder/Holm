@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.19 / Android 1.4.20 – 2026-12-04
+
+### Added & Fixed
+
+- **Extranet automatic re-login:** stores your Extranet credentials locally per device (encrypted on Desktop via DPAPI/user key, private app storage on Android, never synced) so HolyNotch automatically signs back in when the 7-day OAuth refresh token expires.
+- **Extranet expired session visibility:** if a refresh fails because authentication expired (e.g., before re-login credentials are saved), the Start page and Settings immediately display that the session expired instead of keeping stale morning badge intervals.
+
 ## 2.5.18 – 2026-12-03
 
 ### Added

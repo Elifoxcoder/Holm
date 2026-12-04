@@ -193,10 +193,13 @@ class AppState extends ChangeNotifier {
   int extranetTargetMinutes = 492; // 8h 12m default
   int extranetLunchMinutes = 30; // 30m – 90m (1h 30m)
   String? extranetRefreshToken;
+  String? extranetEmail;
+  String? _extranetPassword;
   String? extranetUserName;
   String? _extranetNotifiedDate;
   String? _extranetAccessToken;
   DateTime? _extranetTokenExpires;
+  DateTime? _extranetAutoReloginBlockedUntil;
   ExtranetSnapshot? extranetSnapshot;
   bool _extranetFetching = false;
   Timer? _extranetPoll, _extranetTick;
@@ -278,6 +281,8 @@ class AppState extends ChangeNotifier {
     extranetTargetMinutes = ((j['extranetTargetMinutes'] as num?)?.toInt() ?? 492).clamp(60, 16 * 60);
     extranetLunchMinutes = ((j['extranetLunchMinutes'] as num?)?.toInt() ?? 30).clamp(ExtranetSnapshot.minLunchMinutes, ExtranetSnapshot.maxLunchMinutes);
     extranetRefreshToken = j['extranetRefreshToken'] as String?;
+    extranetEmail = j['extranetEmail'] as String?;
+    _extranetPassword = j['extranetPassword'] as String?;
     extranetUserName = j['extranetUserName'] as String?;
     _extranetNotifiedDate = j['extranetNotifiedDate'] as String?;
     if (extranetEnabled) _startExtranet();
@@ -342,6 +347,8 @@ class AppState extends ChangeNotifier {
       'extranetTargetMinutes': extranetTargetMinutes,
       'extranetLunchMinutes': extranetLunchMinutes,
       'extranetRefreshToken': extranetRefreshToken,
+      'extranetEmail': extranetEmail,
+      'extranetPassword': _extranetPassword,
       'extranetUserName': extranetUserName,
       'extranetNotifiedDate': _extranetNotifiedDate,
       'received': [for (final r in received) r.toJson()],
@@ -411,7 +418,10 @@ class AppState extends ChangeNotifier {
     final auth = await ExtranetClient.signIn(email, password);
     _extranetAccessToken = auth.accessToken;
     _extranetTokenExpires = DateTime.now().add(Duration(seconds: (auth.expiresInSeconds - 20).clamp(30, 3600)));
+    _extranetAutoReloginBlockedUntil = null;
     extranetRefreshToken = auth.refreshToken;
+    extranetEmail = email.trim();
+    _extranetPassword = password;
     extranetUserName = auth.userName ?? email.trim();
     extranetEnabled = true;
     _startExtranet();
@@ -422,7 +432,10 @@ class AppState extends ChangeNotifier {
   void signOutExtranet() {
     _extranetAccessToken = null;
     _extranetTokenExpires = null;
+    _extranetAutoReloginBlockedUntil = null;
     extranetRefreshToken = null;
+    extranetEmail = null;
+    _extranetPassword = null;
     extranetUserName = null;
     extranetSnapshot = null;
     _pushExtranetToNotch(notifyIfReady: false);
@@ -435,7 +448,9 @@ class AppState extends ChangeNotifier {
     _extranetPoll = Timer.periodic(const Duration(minutes: 3), (_) => unawaited(refreshExtranet()));
     _extranetTick = Timer.periodic(const Duration(seconds: 20), (_) => _pushExtranetToNotch(notifyIfReady: true));
     _pushExtranetToNotch(notifyIfReady: false);
-    if (extranetRefreshToken != null) unawaited(refreshExtranet());
+    if (extranetRefreshToken != null || (extranetEmail != null && _extranetPassword != null)) {
+      unawaited(refreshExtranet());
+    }
   }
 
   void _stopExtranet() {
@@ -446,10 +461,32 @@ class AppState extends ChangeNotifier {
     NotchLink.send({'type': 'extranet', 'enabled': false});
   }
 
+  Future<bool> _tryAutoReloginExtranet() async {
+    final blocked = _extranetAutoReloginBlockedUntil;
+    if (blocked != null && DateTime.now().isBefore(blocked)) return false;
+    final email = extranetEmail;
+    final password = _extranetPassword;
+    if (email == null || email.isEmpty || password == null || password.isEmpty) return false;
+    try {
+      final auth = await ExtranetClient.signIn(email, password);
+      _extranetAccessToken = auth.accessToken;
+      _extranetTokenExpires = DateTime.now().add(Duration(seconds: (auth.expiresInSeconds - 20).clamp(30, 3600)));
+      extranetRefreshToken = auth.refreshToken;
+      extranetUserName = auth.userName ?? email;
+      _extranetAutoReloginBlockedUntil = null;
+      _changed();
+      return true;
+    } catch (_) {
+      _extranetAutoReloginBlockedUntil = DateTime.now().add(const Duration(minutes: 30));
+      throw const ExtranetAuthExpiredException('Extranet-Sitzung abgelaufen – automatische Neuanmeldung fehlgeschlagen. Bitte neu anmelden.');
+    }
+  }
+
   Future<void> refreshExtranet() async {
     if (!extranetEnabled || _extranetFetching) return;
     final refreshToken = extranetRefreshToken;
-    if (refreshToken == null || refreshToken.isEmpty) {
+    final hasCreds = extranetEmail != null && extranetEmail!.isNotEmpty && _extranetPassword != null && _extranetPassword!.isNotEmpty;
+    if ((refreshToken == null || refreshToken.isEmpty) && !hasCreds) {
       extranetSnapshot = ExtranetSnapshot(
         fetchedAt: DateTime.now(),
         intervals: const [],
@@ -462,30 +499,44 @@ class AppState extends ChangeNotifier {
     }
     _extranetFetching = true;
     try {
-      if (_extranetAccessToken == null || _extranetTokenExpires == null || DateTime.now().isAfter(_extranetTokenExpires!)) {
-        final auth = await ExtranetClient.refresh(refreshToken);
-        _extranetAccessToken = auth.accessToken;
-        _extranetTokenExpires = DateTime.now().add(Duration(seconds: (auth.expiresInSeconds - 20).clamp(30, 3600)));
-        if (auth.refreshToken.isNotEmpty && auth.refreshToken != extranetRefreshToken) {
-          extranetRefreshToken = auth.refreshToken;
-          _changed();
+      List<ExtranetInterval> intervals;
+      try {
+        if (_extranetAccessToken == null || _extranetTokenExpires == null || DateTime.now().isAfter(_extranetTokenExpires!)) {
+          if (refreshToken == null || refreshToken.isEmpty) {
+            throw const ExtranetAuthExpiredException('Kein Refresh-Token vorhanden.');
+          }
+          final auth = await ExtranetClient.refresh(refreshToken);
+          _extranetAccessToken = auth.accessToken;
+          _extranetTokenExpires = DateTime.now().add(Duration(seconds: (auth.expiresInSeconds - 20).clamp(30, 3600)));
+          if (auth.refreshToken.isNotEmpty && auth.refreshToken != extranetRefreshToken) {
+            extranetRefreshToken = auth.refreshToken;
+            _changed();
+          }
         }
+        intervals = await ExtranetClient.fetchToday(_extranetAccessToken!);
+      } on ExtranetAuthExpiredException {
+        _extranetAccessToken = null;
+        if (!await _tryAutoReloginExtranet()) rethrow;
+        intervals = await ExtranetClient.fetchToday(_extranetAccessToken!);
       }
-      final intervals = await ExtranetClient.fetchToday(_extranetAccessToken!);
       extranetSnapshot = ExtranetSnapshot(
         fetchedAt: DateTime.now(),
         intervals: intervals,
         targetMinutes: extranetTargetMinutes,
+        lunchMinutes: extranetLunchMinutes,
         signedIn: true,
       );
     } catch (e) {
       _extranetAccessToken = null;
+      final authExpired = e is ExtranetAuthExpiredException;
       extranetSnapshot = ExtranetSnapshot(
         fetchedAt: DateTime.now(),
-        intervals: extranetSnapshot?.intervals ?? const [],
+        intervals: authExpired ? const [] : (extranetSnapshot?.intervals ?? const []),
         targetMinutes: extranetTargetMinutes,
+        lunchMinutes: extranetLunchMinutes,
         signedIn: extranetRefreshToken != null,
         error: e.toString().replaceFirst('Exception: ', ''),
+        authExpired: authExpired,
       );
     } finally {
       _extranetFetching = false;
@@ -500,13 +551,18 @@ class AppState extends ChangeNotifier {
       return;
     }
     final now = DateTime.now();
-    if (extranetRefreshToken == null || extranetRefreshToken!.isEmpty) {
+    if ((extranetRefreshToken == null || extranetRefreshToken!.isEmpty) &&
+        (extranetEmail == null || _extranetPassword == null)) {
       NotchLink.send({'type': 'extranet', 'enabled': true, 'title': 'Extranet', 'detail': 'Nicht angemeldet', 'ready': false});
       return;
     }
     final snap = extranetSnapshot;
     if (snap == null) {
       NotchLink.send({'type': 'extranet', 'enabled': true, 'title': 'Extranet', 'detail': 'Lade…', 'ready': false});
+      return;
+    }
+    if (snap.authExpired) {
+      NotchLink.send({'type': 'extranet', 'enabled': true, 'title': 'Extranet', 'detail': 'Sitzung abgelaufen · neu anmelden', 'ready': false});
       return;
     }
     if (snap.intervals.isEmpty) {

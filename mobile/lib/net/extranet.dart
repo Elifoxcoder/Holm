@@ -4,6 +4,14 @@ import 'dart:math';
 
 import 'crypto.dart';
 
+/// Exception thrown when Extranet OAuth refresh or API returns auth expiry (400/401/403).
+class ExtranetAuthExpiredException implements Exception {
+  final String message;
+  const ExtranetAuthExpiredException(this.message);
+  @override
+  String toString() => message;
+}
+
 /// One work interval recorded on extranet.bbcag.ch for today.
 class ExtranetInterval {
   final int fromMinutes;
@@ -23,6 +31,7 @@ class ExtranetSnapshot {
   final int lunchMinutes;
   final bool signedIn;
   final String? error;
+  final bool authExpired;
 
   const ExtranetSnapshot({
     required this.fetchedAt,
@@ -31,6 +40,7 @@ class ExtranetSnapshot {
     required this.signedIn,
     this.error,
     this.lunchMinutes = 30,
+    this.authExpired = false,
   });
 
   bool get isClockedIn => intervals.isNotEmpty && intervals.last.toMinutes == null;
@@ -225,7 +235,11 @@ class ExtranetClient {
       final res = await req.close();
       final body = await res.transform(utf8.decoder).join();
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw Exception('Extranet-Sitzung abgelaufen (${res.statusCode}). Bitte neu anmelden.');
+        final msg = 'Extranet-Sitzung abgelaufen (${res.statusCode}). Bitte neu anmelden.';
+        if (res.statusCode == 400 || res.statusCode == 401) {
+          throw ExtranetAuthExpiredException(msg);
+        }
+        throw Exception(msg);
       }
       return _parseToken(body, null);
     } finally {
@@ -241,6 +255,9 @@ class ExtranetClient {
       final res = await req.close();
       final body = await res.transform(utf8.decoder).join();
       if (res.statusCode < 200 || res.statusCode >= 300) {
+        if (res.statusCode == 401 || res.statusCode == 403) {
+          throw ExtranetAuthExpiredException('Extranet-Sitzung abgelaufen (${res.statusCode}).');
+        }
         throw Exception('Extranet HTTP ${res.statusCode}');
       }
       return parseTodayRecords(body);

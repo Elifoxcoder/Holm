@@ -279,6 +279,9 @@ internal sealed class AppSettings
     /// <summary>Planned lunch break duration in minutes (min 30, max 90 = 1h 30m, starts 11:30 or actual clock-out).</summary>
     public int ExtranetLunchMinutes { get; set; } = 30;
     public string? ExtranetRefreshToken { get; set; }
+    public string? ExtranetEmail { get; set; }
+    /// <summary>DPAPI / user-key encrypted Extranet password for automatic re-login on this device only (never synced).</summary>
+    public string? ExtranetPasswordProtected { get; set; }
     public string? ExtranetUserName { get; set; }
     /// <summary>Local yyyy-MM-dd date on which the "can badge out" notification was already shown.</summary>
     public string? ExtranetNotifiedDate { get; set; }

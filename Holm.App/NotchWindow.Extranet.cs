@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -27,6 +28,7 @@ public sealed partial class NotchWindow
     readonly DispatcherTimer _extranetTick = new() { Interval = TimeSpan.FromSeconds(15) };
     string? _extranetAccessToken;
     DateTime _extranetTokenExpires;
+    DateTime _extranetAutoReloginBlockedUntil;
     ExtranetSnapshot? _extranetSnapshot;
     bool _extranetFetching;
     Action? _extranetSettingsRefresh;
@@ -38,7 +40,7 @@ public sealed partial class NotchWindow
         _todayExtranet.IsVisible = false;
         _todayExtranet.Click += () =>
         {
-            if (string.IsNullOrEmpty(_settings.ExtranetRefreshToken)) ShowHub("extranet");
+            if (string.IsNullOrEmpty(_settings.ExtranetRefreshToken) || _extranetSnapshot?.AuthExpired == true) ShowHub("extranet");
             else OpenExtranetInBrowser();
         };
         row.Children.Add(_todayExtranet);
@@ -54,9 +56,12 @@ public sealed partial class NotchWindow
         _extranetPoll.Start();
         _extranetTick.Start();
         UpdateExtranetUi(notifyIfReady: false);
-        if (!string.IsNullOrEmpty(_settings.ExtranetRefreshToken))
+        if (!string.IsNullOrEmpty(_settings.ExtranetRefreshToken) || HasSavedExtranetCredentials())
             _ = RefreshExtranetAsync();
     }
+
+    bool HasSavedExtranetCredentials()
+        => !string.IsNullOrWhiteSpace(_settings.ExtranetEmail) && !string.IsNullOrWhiteSpace(_settings.ExtranetPasswordProtected);
 
     void StopExtranet()
     {
@@ -73,11 +78,42 @@ public sealed partial class NotchWindow
         catch { }
     }
 
+    async Task<bool> TryAutoReloginExtranetAsync(CancellationToken ct)
+    {
+        if (DateTime.UtcNow < _extranetAutoReloginBlockedUntil) return false;
+        string? email = _settings.ExtranetEmail;
+        string? pass = ExtranetClient.UnprotectPassword(_settings.ExtranetPasswordProtected);
+        if (string.IsNullOrWhiteSpace(email) || string.IsNullOrEmpty(pass)) return false;
+
+        try
+        {
+            var auth = await ExtranetClient.SignInAsync(email, pass, ct);
+            _extranetAccessToken = auth.AccessToken;
+            _extranetTokenExpires = DateTime.UtcNow.AddSeconds(Math.Max(30, auth.ExpiresInSeconds - 20));
+            _extranetAutoReloginBlockedUntil = DateTime.MinValue;
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                _settings.ExtranetRefreshToken = auth.RefreshToken;
+                _settings.ExtranetUserName = auth.UserName ?? email;
+                _settings.Save();
+            });
+            Diag.Log("Extranet auto re-login succeeded");
+            return true;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _extranetAutoReloginBlockedUntil = DateTime.UtcNow.AddMinutes(30);
+            Diag.Log("Extranet auto re-login failed: " + ex.Message);
+            throw new ExtranetAuthExpiredException("Extranet-Sitzung abgelaufen – automatische Neuanmeldung fehlgeschlagen. Bitte neu anmelden.");
+        }
+    }
+
     async Task RefreshExtranetAsync(CancellationToken ct = default)
     {
         if (!_settings.ExtranetEnabled || _extranetFetching) return;
         string? refreshToken = _settings.ExtranetRefreshToken;
-        if (string.IsNullOrEmpty(refreshToken))
+        if (string.IsNullOrEmpty(refreshToken) && !HasSavedExtranetCredentials())
         {
             _extranetSnapshot = new ExtranetSnapshot(DateTime.Now, Array.Empty<ExtranetInterval>(), _settings.ExtranetTargetMinutes, SignedIn: false, LunchMinutes: _settings.ExtranetLunchMinutes);
             Dispatcher.UIThread.Post(() => UpdateExtranetUi(notifyIfReady: false));
@@ -86,25 +122,48 @@ public sealed partial class NotchWindow
         _extranetFetching = true;
         try
         {
-            if (string.IsNullOrEmpty(_extranetAccessToken) || DateTime.UtcNow >= _extranetTokenExpires)
+            IReadOnlyList<ExtranetInterval> intervals;
+            try
             {
-                var auth = await ExtranetClient.RefreshAsync(refreshToken, ct);
-                _extranetAccessToken = auth.AccessToken;
-                _extranetTokenExpires = DateTime.UtcNow.AddSeconds(Math.Max(30, auth.ExpiresInSeconds - 20));
-                if (!string.IsNullOrEmpty(auth.RefreshToken) && auth.RefreshToken != _settings.ExtranetRefreshToken)
+                if (string.IsNullOrEmpty(_extranetAccessToken) || DateTime.UtcNow >= _extranetTokenExpires)
                 {
-                    _settings.ExtranetRefreshToken = auth.RefreshToken;
-                    _settings.Save();
+                    if (string.IsNullOrEmpty(refreshToken))
+                        throw new ExtranetAuthExpiredException("No refresh token saved.");
+                    var auth = await ExtranetClient.RefreshAsync(refreshToken, ct);
+                    _extranetAccessToken = auth.AccessToken;
+                    _extranetTokenExpires = DateTime.UtcNow.AddSeconds(Math.Max(30, auth.ExpiresInSeconds - 20));
+                    if (!string.IsNullOrEmpty(auth.RefreshToken) && auth.RefreshToken != _settings.ExtranetRefreshToken)
+                    {
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                        {
+                            _settings.ExtranetRefreshToken = auth.RefreshToken;
+                            _settings.Save();
+                        });
+                    }
                 }
+                intervals = await ExtranetClient.FetchTodayAsync(_extranetAccessToken!, ct);
             }
-            var intervals = await ExtranetClient.FetchTodayAsync(_extranetAccessToken!, ct);
+            catch (ExtranetAuthExpiredException)
+            {
+                _extranetAccessToken = null;
+                if (!await TryAutoReloginExtranetAsync(ct)) throw;
+                intervals = await ExtranetClient.FetchTodayAsync(_extranetAccessToken!, ct);
+            }
             _extranetSnapshot = new ExtranetSnapshot(DateTime.Now, intervals, _settings.ExtranetTargetMinutes, SignedIn: true, LunchMinutes: _settings.ExtranetLunchMinutes);
         }
         catch (Exception ex)
         {
             Diag.Log("Extranet refresh: " + ex.Message);
             _extranetAccessToken = null;
-            _extranetSnapshot = new ExtranetSnapshot(DateTime.Now, _extranetSnapshot?.Intervals ?? Array.Empty<ExtranetInterval>(), _settings.ExtranetTargetMinutes, SignedIn: !string.IsNullOrEmpty(_settings.ExtranetRefreshToken), Error: ex.Message, LunchMinutes: _settings.ExtranetLunchMinutes);
+            bool authExpired = ex is ExtranetAuthExpiredException;
+            _extranetSnapshot = new ExtranetSnapshot(
+                DateTime.Now,
+                authExpired ? Array.Empty<ExtranetInterval>() : (_extranetSnapshot?.Intervals ?? Array.Empty<ExtranetInterval>()),
+                _settings.ExtranetTargetMinutes,
+                SignedIn: !string.IsNullOrEmpty(_settings.ExtranetRefreshToken),
+                Error: ex.Message,
+                LunchMinutes: _settings.ExtranetLunchMinutes,
+                AuthExpired: authExpired);
         }
         finally
         {
@@ -127,7 +186,7 @@ public sealed partial class NotchWindow
 
         var now = DateTime.Now;
         int targetMin = Math.Clamp(_settings.ExtranetTargetMinutes, 60, 16 * 60);
-        if (string.IsNullOrEmpty(_settings.ExtranetRefreshToken))
+        if (string.IsNullOrEmpty(_settings.ExtranetRefreshToken) && !HasSavedExtranetCredentials())
         {
             _extranetTitle.Text = "Extranet · Nicht angemeldet";
             _extranetMore.Text = "Klicken zum Anmelden in den Einstellungen";
@@ -138,6 +197,12 @@ public sealed partial class NotchWindow
         {
             _extranetTitle.Text = "Extranet";
             _extranetMore.Text = "Lade Arbeitszeit…";
+            return;
+        }
+        if (snap.AuthExpired)
+        {
+            _extranetTitle.Text = "Extranet · Sitzung abgelaufen";
+            _extranetMore.Text = "Klicken zum neu anmelden in den Einstellungen";
             return;
         }
         if (snap.Intervals.Count == 0)
@@ -204,12 +269,16 @@ public sealed partial class NotchWindow
                 UpdateExtranetUi(notifyIfReady: false);
             },
             () => (_settings.ExtranetRefreshToken != null, _settings.ExtranetUserName, _extranetSnapshot),
+            HasSavedExtranetCredentials,
             async (email, password) =>
             {
                 var auth = await ExtranetClient.SignInAsync(email, password);
                 _extranetAccessToken = auth.AccessToken;
                 _extranetTokenExpires = DateTime.UtcNow.AddSeconds(Math.Max(30, auth.ExpiresInSeconds - 20));
+                _extranetAutoReloginBlockedUntil = DateTime.MinValue;
                 _settings.ExtranetRefreshToken = auth.RefreshToken;
+                _settings.ExtranetEmail = email.Trim();
+                _settings.ExtranetPasswordProtected = ExtranetClient.ProtectPassword(password);
                 _settings.ExtranetUserName = auth.UserName ?? email.Trim();
                 _settings.ExtranetEnabled = true;
                 _settings.Save();
@@ -221,7 +290,10 @@ public sealed partial class NotchWindow
             {
                 _extranetAccessToken = null;
                 _extranetSnapshot = null;
+                _extranetAutoReloginBlockedUntil = DateTime.MinValue;
                 _settings.ExtranetRefreshToken = null;
+                _settings.ExtranetEmail = null;
+                _settings.ExtranetPasswordProtected = null;
                 _settings.ExtranetUserName = null;
                 _settings.Save();
                 UpdateExtranetUi(notifyIfReady: false);
@@ -241,6 +313,7 @@ public sealed partial class NotchWindow
         readonly Func<int> _getLunch;
         readonly Action<int> _setLunch;
         readonly Func<(bool SignedIn, string? User, ExtranetSnapshot? Snap)> _state;
+        readonly Func<bool> _hasSavedCreds;
         readonly Func<string, string, Task> _signIn;
         readonly Action _signOut;
         readonly Func<Task> _refreshNow;
@@ -252,6 +325,7 @@ public sealed partial class NotchWindow
             Func<int> getTarget, Action<int> setTarget,
             Func<int> getLunch, Action<int> setLunch,
             Func<(bool SignedIn, string? User, ExtranetSnapshot? Snap)> state,
+            Func<bool> hasSavedCreds,
             Func<string, string, Task> signIn, Action signOut,
             Func<Task> refreshNow, Action openBrowser)
         {
@@ -262,6 +336,7 @@ public sealed partial class NotchWindow
             _getLunch = getLunch;
             _setLunch = setLunch;
             _state = state;
+            _hasSavedCreds = hasSavedCreds;
             _signIn = signIn;
             _signOut = signOut;
             _refreshNow = refreshNow;
@@ -366,10 +441,17 @@ public sealed partial class NotchWindow
                         : $"Gearbeitet: {ExtranetSnapshot.FormatDuration(worked)} · Noch {ExtranetSnapshot.FormatDuration(rem)} (bis {fin:HH:mm})";
                     authStack.Children.Add(new TextBlock { Text = summary, FontSize = 13, Foreground = HubTheme.Dim, TextWrapping = TextWrapping.Wrap });
                 }
-                else if (snap?.Error != null)
+                if (snap?.Error != null)
                 {
                     authStack.Children.Add(new TextBlock { Text = snap.Error, FontSize = 12, Foreground = HubTheme.Red, TextWrapping = TextWrapping.Wrap });
                 }
+                authStack.Children.Add(new TextBlock
+                {
+                    Text = _hasSavedCreds()
+                        ? "Automatische Neuanmeldung aktiv (Zugangsdaten lokal verschlüsselt gespeichert)."
+                        : "Hinweis: Einmal ab- und neu anmelden, um automatische Neuanmeldung nach Token-Ablauf zu aktivieren.",
+                    FontSize = 11.5, Foreground = HubTheme.Dim, TextWrapping = TextWrapping.Wrap,
+                });
                 var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
                 var refBtn = HubTheme.Action("Aktualisieren", primary: true);
                 refBtn.Click += async (_, _) => { refBtn.IsEnabled = false; await _refreshNow(); Refresh(); };
@@ -385,6 +467,11 @@ public sealed partial class NotchWindow
             else
             {
                 authStack.Children.Add(new TextBlock { Text = "Anmeldung (nur dieses Gerät)", FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = Look.Ink });
+                authStack.Children.Add(new TextBlock
+                {
+                    Text = "Zugangsdaten werden lokal verschlüsselt (nur auf diesem Gerät, nie im Account synchronisiert), damit sich HolyNotch bei abgelaufenem Token automatisch neu anmeldet.",
+                    FontSize = 12, Foreground = HubTheme.Dim, TextWrapping = TextWrapping.Wrap,
+                });
                 var emailBox = HubTheme.Field("name@bbcag.ch");
                 var passBox = HubTheme.Field("Passwort");
                 passBox.PasswordChar = '•';

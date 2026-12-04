@@ -9,8 +9,11 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using WinNotch.Sharing;
 
 namespace WinNotch;
+
+public sealed class ExtranetAuthExpiredException(string message) : InvalidOperationException(message);
 
 /// <summary>One work interval recorded on extranet.bbcag.ch for today.</summary>
 public sealed record ExtranetInterval(TimeSpan From, TimeSpan? To);
@@ -22,7 +25,8 @@ public sealed record ExtranetSnapshot(
     int TargetMinutes,
     bool SignedIn,
     string? Error = null,
-    int LunchMinutes = 30)
+    int LunchMinutes = 30,
+    bool AuthExpired = false)
 {
     public const int MinLunchMinutes = 30;
     public const int MaxLunchMinutes = 90;
@@ -126,6 +130,36 @@ public static class ExtranetClient
     const string ClientId = "7R6bulmurfMbXsYQUdOKa1Hg9Z3I5QNq";
     const string RedirectUri = "https://extranet.bbcag.ch";
     const string Scope = "account:manage";
+    static readonly byte[] CredentialEntropy = "HolyNotch extranet credentials v1"u8.ToArray();
+
+    public static string? ProtectPassword(string? password)
+    {
+        if (string.IsNullOrEmpty(password)) return null;
+        byte[] bytes = Encoding.UTF8.GetBytes(password);
+        try
+        {
+            return Convert.ToBase64String(FriendsService.ProtectKey(bytes, CredentialEntropy));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
+    }
+
+    public static string? UnprotectPassword(string? protectedBase64)
+    {
+        if (string.IsNullOrWhiteSpace(protectedBase64)) return null;
+        try
+        {
+            byte[] plain = FriendsService.UnprotectKey(Convert.FromBase64String(protectedBase64), CredentialEntropy);
+            try { return Encoding.UTF8.GetString(plain); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public sealed record AuthResult(string AccessToken, string RefreshToken, int ExpiresInSeconds, string? UserName);
 
@@ -222,7 +256,11 @@ public static class ExtranetClient
         using var resp = await http.PostAsync($"{ApiBase}/oauth/token", form, ct);
         string body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"Extranet session expired ({(int)resp.StatusCode}). Please sign in again.");
+        {
+            int code = (int)resp.StatusCode;
+            string msg = $"Extranet session expired ({code}). Please sign in again.";
+            throw code is 400 or 401 ? new ExtranetAuthExpiredException(msg) : new InvalidOperationException(msg);
+        }
         return ParseTokenResponse(body, null);
     }
 
@@ -235,7 +273,12 @@ public static class ExtranetClient
         using var resp = await http.SendAsync(req, ct);
         string body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"Extranet returned HTTP {(int)resp.StatusCode}.");
+        {
+            int code = (int)resp.StatusCode;
+            if (code is 401 or 403)
+                throw new ExtranetAuthExpiredException($"Extranet session expired ({code}).");
+            throw new InvalidOperationException($"Extranet returned HTTP {code}.");
+        }
         return ParseTodayRecords(body);
     }
 
