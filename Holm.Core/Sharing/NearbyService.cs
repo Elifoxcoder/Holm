@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -14,23 +16,22 @@ using System.Threading.Tasks;
 
 namespace WinNotch.Sharing;
 
-/// <summary>Another Holm on the same network. Discovery and its ephemeral ECDH do not authenticate an account or person.</summary>
-public sealed record NearbyPeer(Guid Id, string Name, IPEndPoint Endpoint, DateTime LastSeen)
-{
-    public bool IsAuthenticated => false;
-}
+/// <summary>Another Holm on the same network (unauthenticated LAN announcement unless verified via SAS).</summary>
+public sealed record NearbyPeer(Guid Id, string Name, IPEndPoint Endpoint, DateTime LastSeen, bool Authenticated = false);
 
 /// <summary>
 /// Finds other Holm apps on the local network (a small UDP broadcast) and accepts their transfers
 /// (TCP). Each connection agrees on a fresh key (ECDH P-256), so nothing crosses the network in clear text.
-/// Nothing polls: there is one announcement a minute, and others answer when someone asks.
+/// Nothing polls: there is one small query every 30 seconds (and one when the network changes), and others answer it.
 /// </summary>
 public sealed class NearbyService : IDisposable
 {
     public const int DefaultDiscoveryPort = 47811;
     const string App = "WinNotch"; // the app's former name, kept so Holm and older versions still find each other
     static readonly TimeSpan PeerLifetime = TimeSpan.FromMinutes(3);
+    /// <summary>A connection has this long for its key exchange and its first Offer before it is closed.</summary>
     public static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(20);
+    /// <summary>Key exchanges run side by side up to this many; only a valid Offer then competes for the one transfer slot.</summary>
     internal const int MaxConcurrentHandshakes = 4;
 
     readonly Guid _id = Guid.NewGuid();
@@ -54,7 +55,7 @@ public sealed class NearbyService : IDisposable
     /// Handles an incoming transfer (normally <see cref="FileTransfer.ReceiveAsync"/> with the user's answer).
     /// Only one runs at a time; others are turned away while it does.
     /// </summary>
-    public Func<SecureChannel, string, CancellationToken, Task>? Incoming { get; set; }
+    public Func<SecureChannel, string, Task>? Incoming { get; set; }
 
     /// <param name="extraTargets">Also announce to these endpoints (used by the tests, which run two services on one machine).</param>
     public NearbyService(string name, int discoveryPort = DefaultDiscoveryPort, IReadOnlyList<IPEndPoint>? extraTargets = null)
@@ -126,7 +127,7 @@ public sealed class NearbyService : IDisposable
         await Task.Delay(700, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Connects to a peer for sending; the returned channel is encrypted.</summary>
+    /// <summary>Connects to a peer for sending; the returned channel is encrypted with an out-of-band SAS code.</summary>
     public static async Task<SecureChannel> ConnectAsync(NearbyPeer peer, CancellationToken ct)
     {
         var client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
@@ -136,8 +137,8 @@ public sealed class NearbyService : IDisposable
             timeout.CancelAfter(TimeSpan.FromSeconds(8));
             await client.ConnectAsync(peer.Endpoint, timeout.Token).ConfigureAwait(false);
             var stream = new NetworkStream(client.Client, ownsSocket: true);
-            var key = await AgreeKeyAsync(stream, initiator: true, timeout.Token).ConfigureAwait(false);
-            return new SecureChannel(stream, key, initiator: true);
+            var (key, sas) = await AgreeKeyWithSasAsync(stream, initiator: true, timeout.Token).ConfigureAwait(false);
+            return new SecureChannel(stream, key, initiator: true, verificationCode: sas, authenticated: false);
         }
         catch
         {
@@ -156,9 +157,10 @@ public sealed class NearbyService : IDisposable
         {
             Broadcast("query"); // introduces us and asks the others to say hello
             await Task.Delay(TimeSpan.FromMilliseconds(900), ct).ConfigureAwait(false);
-            Broadcast("query"); // a second packet in case the first Wi-Fi broadcast was dropped
+            Broadcast("query"); // once more, in case Wi-Fi dropped the first broadcast
             while (!ct.IsCancellationRequested)
             {
+                // A query rather than a hello: the others answer it, so a peer that missed us finds us within 30 s.
                 await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
                 Broadcast("query");
             }
@@ -185,6 +187,7 @@ public sealed class NearbyService : IDisposable
     void OnAddressChanged(object? sender, EventArgs e)
     {
         _targets = null;
+        // A new network (Wi-Fi switched, VPN, wake from sleep): ask who's there now instead of waiting for the next round.
         try { Broadcast("query"); } catch { }
     }
 
@@ -236,23 +239,33 @@ public sealed class NearbyService : IDisposable
             catch (JsonException) { continue; }
             if (packet == null || packet.App != App || packet.V != 1 || packet.Id == _id) continue;
 
+            var now = DateTime.UtcNow;
+            var senderIp = result.RemoteEndPoint.Address;
             if (packet.T == "bye")
             {
-                // A different host must not be able to remove a live peer merely by repeating its random id.
-                if (_peers.TryGetValue(packet.Id, out var known) && known.Endpoint.Address.Equals(result.RemoteEndPoint.Address)
-                    && _peers.TryRemove(packet.Id, out _)) PeersChanged?.Invoke();
+                if (_peers.TryGetValue(packet.Id, out var existingBye)
+                    && existingBye.Endpoint.Address.Equals(senderIp)
+                    && _peers.TryRemove(packet.Id, out _))
+                    PeersChanged?.Invoke();
                 continue;
             }
             if (packet.Port is <= 0 or > 65535) continue;
 
+            // Refuse to overwrite an active, non-expired peer entry from a different source IP (HOLM-SEC-002).
+            if (_peers.TryGetValue(packet.Id, out var existing)
+                && now - existing.LastSeen < PeerLifetime
+                && !existing.Endpoint.Address.Equals(senderIp))
+            {
+                continue;
+            }
+
             string name = FileTransfer.CleanDisplayName(packet.Name, 40);
-            var peer = new NearbyPeer(packet.Id, name.Length > 0 ? name : "Holm", new IPEndPoint(result.RemoteEndPoint.Address, packet.Port), DateTime.UtcNow);
-            if (!TryUpdatePeer(_peers, peer, out bool isNew)) continue;
+            var peer = new NearbyPeer(packet.Id, name.Length > 0 ? name : "Holm", new IPEndPoint(senderIp, packet.Port), now, Authenticated: false);
+            bool isNew = !_peers.ContainsKey(packet.Id);
+            _peers[packet.Id] = peer;
             // The same device started again (an update, a restart): same name and address, new id. Its old entry goes
-            // now, not after three minutes, or it shows twice. Display names never authenticate or merge identities.
-            if (isNew)
-                foreach (var old in _peers.Values.Where(p => p.Id != packet.Id && p.Name == peer.Name && p.Endpoint.Address.Equals(peer.Endpoint.Address)).ToList())
-                    _peers.TryRemove(old.Id, out _);
+            // now, not after three minutes, or it shows twice. Names never authenticate or merge anything else.
+            if (isNew) RemoveRestartedDuplicates(_peers, peer);
             if (isNew) PeersChanged?.Invoke();
 
             if (packet.T == "query")
@@ -264,28 +277,12 @@ public sealed class NearbyService : IDisposable
         }
     }
 
-    /// <summary>A live id is bound to the address that first announced it; only its port and name may change.</summary>
-    internal static bool TryUpdatePeer(ConcurrentDictionary<Guid, NearbyPeer> peers, NearbyPeer peer, out bool isNew)
+    /// <summary>Drops older entries with the same name and address as <paramref name="peer"/> but another id.</summary>
+    internal static void RemoveRestartedDuplicates(ConcurrentDictionary<Guid, NearbyPeer> peers, NearbyPeer peer)
     {
-        isNew = false;
-        while (true)
-        {
-            if (peers.TryGetValue(peer.Id, out var known))
-            {
-                if (!known.Endpoint.Address.Equals(peer.Endpoint.Address))
-                {
-                    // Roaming is fine after the old announcement is no longer live; a live id stays bound to its IP.
-                    if (DateTime.UtcNow - known.LastSeen < PeerLifetime || !peers.TryUpdate(peer.Id, peer, known)) return false;
-                    isNew = true;
-                    return true;
-                }
-                if (peers.TryUpdate(peer.Id, peer, known)) return true;
-            }
-            else
-            {
-                if (peers.TryAdd(peer.Id, peer)) { isNew = true; return true; }
-            }
-        }
+        foreach (var old in peers.Values.Where(p => p.Id != peer.Id && p.Name == peer.Name
+                                                    && p.Endpoint.Address.Equals(peer.Endpoint.Address)).ToList())
+            peers.TryRemove(old.Id, out _);
     }
 
     // ───────────── incoming transfers ─────────────
@@ -300,54 +297,60 @@ public sealed class NearbyService : IDisposable
             catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
             catch (SocketException) { continue; }
-            if (!_handshakes.Wait(0)) { client.Dispose(); continue; }
+            if (!_handshakes.Wait(0)) { client.Dispose(); continue; } // too many half-open connections at once
             _ = HandleAsync(client, ct);
         }
     }
 
+    /// <summary>
+    /// One incoming connection. The key exchange and the first frame run under a short timeout and only take one of
+    /// a few handshake permits; the single transfer slot is taken only once a valid Offer has arrived (HOLM-SEC-005),
+    /// so silent connections from someone on the network cannot block real transfers.
+    /// </summary>
     async Task HandleAsync(TcpClient client, CancellationToken ct)
     {
         bool handshakeHeld = true;
+        bool hasSlot = false;
         try
         {
             using (client)
             {
-                bool hasSlot = false;
-                try
-                {
-                    var handler = Incoming;
-                    if (handler == null) return;
-                    client.NoDelay = true;
-                    using var stream = new NetworkStream(client.Client, ownsSocket: false);
-                    using var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    handshake.CancelAfter(_handshakeTimeout);
-                    byte[] key = await AgreeKeyAsync(stream, initiator: false, handshake.Token).ConfigureAwait(false);
-                    await using var channel = new SecureChannel(stream, key, initiator: false);
+                var handler = Incoming;
+                if (handler == null) return;
+                client.NoDelay = true;
+                var stream = new NetworkStream(client.Client, ownsSocket: false);
+                using var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                handshake.CancelAfter(_handshakeTimeout);
+                var (key, sas) = await AgreeKeyWithSasAsync(stream, initiator: false, handshake.Token).ConfigureAwait(false);
+                await using var channel = new SecureChannel(stream, key, initiator: false, verificationCode: sas, authenticated: false);
 
-                    // Do not let a silent connection take the only slot. Validate and buffer the Offer first; the normal
-                    // FileTransfer handler receives that same frame, so neither the wire format nor the app API changes.
-                    var first = await channel.ReceiveAndBufferAsync(handshake.Token).ConfigureAwait(false);
-                    FileTransfer.ParseOfferFrame(first);
-                    _handshakes.Release();
-                    handshakeHeld = false;
-                    if (!await _incomingSlot.WaitAsync(0, handshake.Token).ConfigureAwait(false)) return;
-                    hasSlot = true;
-                    handshake.CancelAfter(Timeout.InfiniteTimeSpan); // the bounded handshake is over; a valid prompt may wait
-                    string from = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
-                    await handler(channel, from, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) { Diag.Log("Incoming transfer failed: " + ex.Message); }
-                finally { if (hasSlot) _incomingSlot.Release(); }
+                // Check and keep the Offer; the handler then reads that same frame, so the conversation is unchanged.
+                var first = await channel.ReceiveAndBufferAsync(handshake.Token).ConfigureAwait(false);
+                FileTransfer.ParseOfferFrame(first);
+                _handshakes.Release();
+                handshakeHeld = false;
+
+                if (!await _incomingSlot.WaitAsync(0, ct).ConfigureAwait(false)) return; // already busy with someone
+                hasSlot = true;
+                await handler(channel, ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString()).ConfigureAwait(false);
             }
         }
-        finally { if (handshakeHeld) _handshakes.Release(); }
+        catch (Exception ex) { Diag.Log("Incoming transfer failed: " + ex.Message); }
+        finally
+        {
+            if (hasSlot) _incomingSlot.Release();
+            if (handshakeHeld) _handshakes.Release();
+        }
     }
 
     /// <summary>
-    /// Ephemeral ECDH: both sides send a fresh public key; the shared key also covers both public keys,
-    /// so it is bound to this one connection.
+    /// Ephemeral ECDH: both sides send a fresh NIST P-256 public key; the shared key and a 6-digit
+    /// Short Authentication String (SAS) both cover the transcript of the two public keys.
     /// </summary>
     internal static async Task<byte[]> AgreeKeyAsync(Stream stream, bool initiator, CancellationToken ct)
+        => (await AgreeKeyWithSasAsync(stream, initiator, ct).ConfigureAwait(false)).Key;
+
+    internal static async Task<(byte[] Key, string Sas)> AgreeKeyWithSasAsync(Stream stream, bool initiator, CancellationToken ct)
     {
         using var ecdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         byte[] mine = ecdh.PublicKey.ExportSubjectPublicKeyInfo();
@@ -362,23 +365,30 @@ public sealed class NearbyService : IDisposable
         var theirs = new byte[length];
         await stream.ReadExactlyAsync(theirs, ct).ConfigureAwait(false);
 
-        using var other = ECDiffieHellman.Create();
-        ECParameters parameters;
-        try
+        ECDiffieHellman other;
+        try { other = SecurityGuards.ImportP256PublicKey(theirs); }
+        catch (Exception ex) when (ex is CryptographicException or ArgumentException)
         {
-            other.ImportSubjectPublicKeyInfo(theirs, out _);
-            parameters = other.ExportParameters(includePrivateParameters: false);
+            throw new InvalidDataException("Bad key.", ex);
         }
-        catch (Exception ex) when (ex is CryptographicException or ArgumentException or PlatformNotSupportedException)
+        using (other)
         {
-            throw new InvalidDataException("Bad key.");
+            byte[] transcript = SHA256.HashData(initiator ? Concat(mine, theirs) : Concat(theirs, mine));
+            byte[] key = ecdh.DeriveKeyFromHash(other.PublicKey, HashAlgorithmName.SHA256, Encoding.ASCII.GetBytes("WinNotch LAN v1"), transcript);
+            string sas = ComputeSas(transcript);
+            return (key, sas);
         }
-        // KeySize alone also accepts other 256-bit curves. The installed wire protocol is specifically NIST P-256.
-        if (other.KeySize != 256 || !string.Equals(parameters.Curve.Oid.Value, "1.2.840.10045.3.1.7", StringComparison.Ordinal))
-            throw new InvalidDataException("Bad key.");
+    }
 
-        byte[] transcript = SHA256.HashData(initiator ? Concat(mine, theirs) : Concat(theirs, mine));
-        return ecdh.DeriveKeyFromHash(other.PublicKey, HashAlgorithmName.SHA256, Encoding.ASCII.GetBytes("WinNotch LAN v1"), transcript);
+    internal static string ComputeSas(byte[] transcript)
+    {
+        byte[] label = "Holm LAN SAS v1"u8.ToArray();
+        byte[] input = new byte[transcript.Length + label.Length];
+        transcript.CopyTo(input, 0);
+        label.CopyTo(input, transcript.Length);
+        byte[] hash = SHA256.HashData(input);
+        uint code = BinaryPrimitives.ReadUInt32BigEndian(hash) % 1_000_000;
+        return code.ToString("D6", CultureInfo.InvariantCulture);
     }
 
     static byte[] Concat(byte[] a, byte[] b)

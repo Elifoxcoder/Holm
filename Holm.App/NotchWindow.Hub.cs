@@ -20,8 +20,9 @@ public sealed partial class NotchWindow
 {
     const string FriendGlyph = "", ChatsGlyph = "";
 
-    /// <summary>The friend the next page should open with (the chat with them, say).</summary>
+    /// <summary>The friend or group the next page should open with (the chat with them, say).</summary>
     Friend? _hubFriend;
+    ChatGroup? _hubGroup;
     SocialContext? _social;
     ChatStore _chats = null!;
     string? _lastOfferedInvite;
@@ -30,38 +31,37 @@ public sealed partial class NotchWindow
 
     void InitHub()
     {
-        _chats = new ChatStore(Path.Combine(Diag.Folder, "chats.json"), _friends.ChatStorageKey());
+        _chats = new ChatStore(Path.Combine(Diag.Folder, "chats.json"), _friends.ChatStorageKey, _friends.LegacyChatStorageKey);
         _chats.Changed += _ => Dispatcher.UIThread.Post(() => _settingsWindow?.RefreshBadges());
+        _friends.IdentityChanged += () => _chats.RefreshEncryption();
         _friends.ChatReceived += OnChatReceived;
         _friends.GifReceived += OnGifReceived;
         _friends.ReactionReceived += OnReactionReceived;
+        _friends.OwnChatSynced += OnOwnChatSynced;
+        _friends.OwnReactionSynced += (friend, id, emoji) => _chats.SetReaction(friend.Key, id, mine: true, emoji);
         _friends.GroupInviteReceived += OnGroupInviteReceived;
         _friends.GroupChatReceived += OnGroupChatReceived;
         _friends.GroupReactionReceived += OnGroupReactionReceived;
         _friends.GroupLeaveReceived += OnGroupLeaveReceived;
         _friends.OwnGroupChatSynced += OnOwnGroupChatSynced;
-        _friends.ChatEditReceived += (friend, id, text) => _chats.Edit(friend.Key, id, text);
-        _friends.OwnChatEditSynced += (friend, id, text) => _chats.Edit(friend.Key, id, text);
+        _friends.OwnGroupReactionSynced += OnOwnGroupReactionSynced;
+        _friends.OwnGroupLeaveSynced += OnOwnGroupLeaveSynced;
+        _friends.ChatEditReceived += (friend, id, text) => _chats.Edit(friend.Key, id, text, byMe: false);
+        _friends.OwnChatEditSynced += (friend, id, text) => _chats.Edit(friend.Key, id, text, byMe: true);
         _friends.GroupChatEditReceived += OnGroupChatEditReceived;
         _friends.OwnGroupChatEditSynced += OnOwnGroupChatEditSynced;
-        _friends.OwnChatSynced += (friend, id, text, sent, gif) =>
-        {
-            _chats.Add(friend.Key, new FriendMessage { Id = id, Mine = true, Text = gif ?? text, Gif = gif, Sent = sent, State = ChatState.Sent }, unread: false);
-            if (gif != null) RememberGif(gif);
-        };
-        _friends.OwnReactionSynced += (friend, id, emoji) => _chats.SetReaction(friend.Key, id, mine: true, emoji);
         _friends.RemovedUs += friend => _chats.Forget(friend.Key);
 
         _friends.InviteAccepted += card =>
         {
             FriendsChanged();
-            ShowPeek(FriendGlyph, $"{card.Name} is now your friend", "They used your invite code", null, seconds: 5);
+            ShowPeek(FriendGlyph, L10n.Format("{0} is now your friend", card.Name), "They used your invite code", null, seconds: 5);
         };
         _friends.LateAnswer += (card, yes) =>
         {
             FriendsChanged();
-            if (yes) ShowPeek(FriendGlyph, $"You and {card.Name} are now friends", "They accepted your request", null, seconds: 5);
-            else ShowPeek("", $"{card.Name} declined your request", "", RedBrush, seconds: 4);
+            if (yes) ShowPeek(FriendGlyph, L10n.Format("You and {0} are now friends", card.Name), "They accepted your request", null, seconds: 5);
+            else ShowPeek("", L10n.Format("{0} declined your request", card.Name), "", RedBrush, seconds: 4);
         };
         _friends.InvitesChanged += () => _social?.Raise();
         _friends.FriendRequested += (_, _) => _social?.Raise();
@@ -77,13 +77,13 @@ public sealed partial class NotchWindow
         var social = Social();
         return new List<HubPage>
         {
-            new("activity", "\uE716", "Active now", "What your friends are up to", () => new ActivityPage(social)),
-            new("chat", ChatsGlyph, "Chat", "Messages with your friends, sealed so only you two can read them",
-                () => { var page = new ChatPage(social, _hubFriend); _hubFriend = null; return page; },
+            new("activity", "\uE716", L10n.T("Active now"), "", () => new ActivityPage(social)),
+            new("chat", ChatsGlyph, "Chat", L10n.T("Messages with your friends, sealed so only you two can read them"),
+                () => { var page = new ChatPage(social, _hubFriend, _hubGroup); _hubFriend = null; _hubGroup = null; return page; },
                 () => social.Chats.UnreadTotal),
-            new("achievements", "\uE734", "Achievements", "What you've done with HolyNotch",
+            new("achievements", "\uE734", L10n.T("Achievements"), L10n.T("What you've done with HolyNotch"),
                 () => new AchievementsPage(_achievements)),
-            new("add", FriendGlyph, "Add a friend", "Share your invite code, or type in a friend's",
+            new("add", FriendGlyph, L10n.T("Add a friend"), L10n.T("Share your invite code, or type in a friend's"),
                 () => new AddFriendPage(social), () => social.Incoming().Count),
         };
     }
@@ -117,6 +117,7 @@ public sealed partial class NotchWindow
         Edit = EditChat,
         Wave = WaveAt,
         Stream = StreamTo,
+        Call = _callMedia.IsSupported ? CallFriend : null,
         QuickReactions = () => ChatReaction.Quick(_settings.QuickReactions),
         SetQuickReactions = list => { _settings.QuickReactions = list.ToList(); _settings.Save(); },
         RecentGifs = () => _settings.RecentGifs,
@@ -134,7 +135,7 @@ public sealed partial class NotchWindow
         LeaveGroup = LeaveGroupAsync,
         Animate = () => _settings.Animations,
         Copy = TrySetClipboardAsync,
-        Open = (page, friend) => { _hubFriend = friend; ShowHub(page); },
+        Open = (page, friend) => { _hubFriend = friend; _hubGroup = null; ShowHub(page); },
     };
 
     async Task<bool> RemoveFriendFromChatAsync(Friend friend)
@@ -148,12 +149,12 @@ public sealed partial class NotchWindow
     {
         if (!_settings.Beam)
         {
-            ShowPeek("", "Turn on Beam to send files", "", null);
+            ShowPeek("", L10n.T("Turn on Beam to send files"), "", null);
             return;
         }
         if (_busy || _draggingOut)
         {
-            ShowPeek("", "Wait until the current task finishes", "", null);
+            ShowPeek("", L10n.T("Wait until the current task finishes"), "", null);
             return;
         }
         SendTo(new ShareTarget(null, friend), paths);
@@ -170,20 +171,20 @@ public sealed partial class NotchWindow
 
     async Task<(OwnInvite? Invite, string? Error)> GetInviteAsync(bool fresh)
     {
-        if (!_settings.Beam) return (null, "Turn on Beam in Settings to add friends");
+        if (!_settings.Beam) return (null, L10n.T("Turn on Beam in Settings to add friends"));
         try { return (await _friends.InviteAsync(fresh, CancellationToken.None), null); }
         catch (IOException ex) { return (null, ex.Message); }
         catch (Exception ex) when (ex is CryptographicException or ArgumentException)
         {
             Diag.Log("Couldn't make a friend invite: " + ex.Message);
-            return (null, "Your friend identity couldn't be used. Try again or add a new long friend code.");
+            return (null, L10n.T("Your friend identity couldn't be used. Try again or add a new long friend code."));
         }
     }
 
     /// <summary>Adds the friend behind a typed or pasted code: an invite code, or an old long friend code.</summary>
     async Task<(bool Ok, string Message)> AddFriendByCodeAsync(string text)
     {
-        if (!_settings.Beam) return (false, "Turn on Beam in Settings to add friends.");
+        if (!_settings.Beam) return (false, L10n.T("Turn on Beam in Settings to add friends."));
         try
         {
             if (FriendInvite.Find(text) is { } code)
@@ -192,34 +193,34 @@ public sealed partial class NotchWindow
                 FriendsChanged();
                 return result switch
                 {
-                    InviteResult.Added => (true, $"You and {card!.Name} are now friends."),
-                    InviteResult.Sent => (true, $"Sent to {card!.Name}. You'll be friends as soon as their HolyNotch is on."),
-                    InviteResult.AlreadyFriends => (true, $"{card!.Name} is already your friend."),
-                    InviteResult.OwnCode => (false, "That's your own code: send it to a friend."),
-                    _ => (false, "That code doesn't work. It may have run out: ask your friend for a new one."),
+                    InviteResult.Added => (true, L10n.Format("You and {0} are now friends.", card!.Name)),
+                    InviteResult.Sent => (true, L10n.Format("Sent to {0}. You'll be friends as soon as their HolyNotch is on.", card!.Name)),
+                    InviteResult.AlreadyFriends => (true, L10n.Format("{0} is already your friend.", card!.Name)),
+                    InviteResult.OwnCode => (false, L10n.T("That's your own code: send it to a friend.")),
+                    _ => (false, L10n.T("That code doesn't work. It may have run out: ask your friend for a new one.")),
                 };
             }
             if (FriendIdentity.ParseFriendCode(text) is { } longCard)
             {
-                if (_friends.IsMe(longCard)) return (false, "That's your own friend code.");
-                if (_friends.Find(longCard.Key) != null) return (true, $"{longCard.Name} is already your friend.");
+                if (_friends.IsMe(longCard)) return (false, L10n.T("That's your own friend code."));
+                if (_friends.Find(longCard.Key) != null) return (true, L10n.Format("{0} is already your friend.", longCard.Name));
                 var answer = await _friends.RequestAddAsync(longCard, TimeSpan.FromSeconds(25), CancellationToken.None);
                 FriendsChanged();
                 return answer switch
                 {
-                    FriendRequestResult.Accepted => (true, $"You and {longCard.Name} are now friends."),
-                    FriendRequestResult.Declined => (false, $"{longCard.Name} declined."),
-                    _ => (true, $"Request sent to {longCard.Name}. You'll be friends once they accept it in their notch."),
+                    FriendRequestResult.Accepted => (true, L10n.Format("You and {0} are now friends.", longCard.Name)),
+                    FriendRequestResult.Declined => (false, L10n.Format("{0} declined.", longCard.Name)),
+                    _ => (true, L10n.Format("Request sent to {0}. You'll be friends once they accept it in their notch.", longCard.Name)),
                 };
             }
         }
         catch (IOException ex) { return (false, ex.Message + ". Check your connection and try again."); }
         catch (Exception ex) when (ex is CryptographicException or ArgumentException)
         {
-            Diag.Log("Couldn't use a friend code: " + ex.Message);
-            return (false, "That friend code has an unsupported key or inbox address. Ask for a new code.");
+            Diag.Log("Add friend rejected invalid card: " + ex.GetType().Name);
+            return (false, L10n.T("That code isn't valid."));
         }
-        return (false, "That isn't a HolyNotch code. Codes look like HN-7KQ2-9XF4.");
+        return (false, L10n.T("That isn't a HolyNotch code. Codes look like HN-7KQ2-9XF4."));
     }
 
     async Task AnswerFromHubAsync(Friend card, string requestId, bool accept)
@@ -240,8 +241,8 @@ public sealed partial class NotchWindow
         if (FriendInvite.FindInMessage(text) is not { } code) return false;
         if (_friends.Invites.Any(i => i.Code == code) || code == _lastOfferedInvite) return true; // ours, or asked already
         _lastOfferedInvite = code;
-        ShowTask(FriendGlyph, ShareBlue, "HolyNotch invite code copied", "Add the friend who sent it?", null,
-                 ("Add", () => _ = AddCopiedInviteAsync(code)), ("Not now", HideTask));
+        ShowTask(FriendGlyph, ShareBlue, L10n.T("HolyNotch invite code copied"), L10n.T("Add the friend who sent it?"), null,
+                 ("Add", () => _ = AddCopiedInviteAsync(code)), (L10n.T("Not now"), HideTask));
         _taskHide.Interval = TimeSpan.FromSeconds(20);
         _taskHide.Start();
         return true;
@@ -250,7 +251,7 @@ public sealed partial class NotchWindow
     async Task AddCopiedInviteAsync(string code)
     {
         var cts = BeginTask();
-        ShowTask(FriendGlyph, ShareBlue, "Adding your friend…", "Looking up the invite", null, null, ("Cancel", CancelTask));
+        ShowTask(FriendGlyph, ShareBlue, L10n.T("Adding your friend…"), L10n.T("Looking up the invite"), null, null, (L10n.T("Cancel"), CancelTask));
         var (ok, message) = await AddFriendByCodeAsync(code);
         if (cts.IsCancellationRequested)
         {
@@ -258,22 +259,33 @@ public sealed partial class NotchWindow
             return;
         }
         if (ok) EndTask(FriendGlyph, ShareBlue, message.Split(". ")[0].TrimEnd('.'), message.Contains(". ") ? message[(message.IndexOf(". ") + 2)..] : "");
-        else EndTask("", RedBrush, "Couldn't add the friend", message);
+        else EndTask("", RedBrush, L10n.T("Couldn't add the friend"), message);
     }
 
     // ───────────── chat ─────────────
 
     /// <summary>Whether the Holm window is in front, showing the chat with this friend.</summary>
     bool Reading(Friend friend)
-        => _settingsWindow is { IsActive: true, ShownView: ChatPage page } && page.Friend?.Key == friend.Key;
+        => _settingsWindow is { IsActive: true, IsLocked: false, ShownView: ChatPage page } && page.Friend?.Key == friend.Key;
 
     void OnChatReceived(Friend friend, string id, string text, long sent)
         => Received(friend, new FriendMessage { Id = id, Mine = false, Text = text, Sent = sent, State = ChatState.Received });
 
     void OnGifReceived(Friend friend, string id, string url, long sent)
     {
-        Received(friend, new FriendMessage { Id = id, Mine = false, Text = url, Gif = url, Sent = sent, State = ChatState.Received });
-        RememberGif(url);
+        if (ChatGif.Clean(url) is not { } clean) return;
+        Received(friend, new FriendMessage { Id = id, Mine = false, Text = clean, Gif = clean, Sent = sent, State = ChatState.Received });
+        RememberGif(clean);
+    }
+
+    void OnOwnChatSynced(Friend friend, string id, string text, long sent, string? gif)
+    {
+        string? cleanGif = gif != null ? ChatGif.Clean(gif) : null;
+        _chats.Add(friend.Key, new FriendMessage
+        {
+            Id = id, Mine = true, Text = cleanGif ?? text, Gif = cleanGif, Sent = sent, State = ChatState.Sent,
+        }, unread: false);
+        if (cleanGif != null) RememberGif(cleanGif);
     }
 
     void Received(Friend friend, FriendMessage message)
@@ -282,17 +294,17 @@ public sealed partial class NotchWindow
         if (!_chats.Add(friend.Key, message, unread: !reading)) return; // a note seen before
         Diag.Log(message.Gif != null ? "Chat GIF from a friend" : "Chat message from a friend");
         if (reading || !_settings.ChatPopups) return;
-        if (_busy || _taskVisible || _sharing || _hiddenForFullscreen)
+        if (_busy || _taskVisible || _sharing || _hiddenForFullscreen || HiddenByChoice)
         {
-            ShowPeek(null, $"Message from {friend.Name}", "", null, seconds: 4);
+            ShowPeek(null, L10n.Format("Message from {0}", friend.Name), "", null, seconds: 4);
             return;
         }
-        string preview = message.Gif != null ? "Sent a GIF" : message.Text.Replace('\n', ' ');
+        string preview = message.Gif != null ? L10n.T("Sent a GIF") : message.Text.Replace('\n', ' ');
         if (preview.Length > 80) preview = preview[..80] + "…";
         // Like Instagram: react right from the notification, with the first two quick reactions.
         var quick = ChatReaction.Quick(_settings.QuickReactions);
         ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), friend.Name, preview, null,
-                 ("Reply", () => { HideTask(); OpenChat(friend); }), (quick[1], () => InstantReact(friend, message, quick[1])), textIcon: true);
+                 (L10n.T("Reply"), () => { HideTask(); OpenChat(friend); }), (quick[1], () => InstantReact(friend, message, quick[1])), textIcon: true);
         ShowTaskExtra(quick[0], () => InstantReact(friend, message, quick[0]));
         if (message.Gif != null)
         {
@@ -312,9 +324,10 @@ public sealed partial class NotchWindow
 
     async Task ShowTaskGifAsync(string url, string messageId)
     {
+        if (ChatGif.Clean(url) is not { } clean) return;
         try
         {
-            var gif = await GifCache.LoadAsync(url, 96);
+            var gif = await GifCache.LoadAsync(clean, 96);
             if (gif == null || gif.Frames.Count == 0 || !_taskVisible || _taskGif?.Id != messageId) return;
             var brush = new Avalonia.Media.ImageBrush(gif.Frames[0]) { Stretch = Avalonia.Media.Stretch.UniformToFill };
             if (_settings.Animations && gif.Frames.Count > 1 && gif.Duration > TimeSpan.Zero)
@@ -334,7 +347,7 @@ public sealed partial class NotchWindow
     {
         HideTask();
         if (_chats.Find(friend.Key, message.Id) is { } stored && stored.MyReaction != emoji) ReactTo(friend, stored, emoji);
-        ShowPeek(null, $"Reacted {emoji}", "", null, seconds: 2);
+        ShowPeek(null, L10n.Format("Reacted {0}", emoji), "", null, seconds: 2);
     }
 
     void OnReactionReceived(Friend friend, string messageId, string? emoji)
@@ -343,7 +356,7 @@ public sealed partial class NotchWindow
         Diag.Log("Chat reaction from a friend");
         if (emoji == null || Reading(friend) || !_settings.ChatPopups) return;
         if (_chats.Find(friend.Key, messageId) is not { Mine: true }) return; // only reactions to what we wrote are news
-        ShowPeek(null, $"{friend.Name} reacted {emoji}", "", null, seconds: 3);
+        ShowPeek(null, L10n.Format("{0} reacted {1}", friend.Name, emoji), "", null, seconds: 3);
     }
 
     /// <summary>Our reaction to a message: set at once on this computer, then sent to the friend (tried twice).</summary>
@@ -385,7 +398,20 @@ public sealed partial class NotchWindow
     void OpenChat(Friend? friend)
     {
         _hubFriend = friend;
+        _hubGroup = null;
         ShowHub("chat");
+        if (friend != null && _settingsWindow?.ShownView is ChatPage page && page.Friend?.Key != friend.Key)
+            page.Select(friend);
+    }
+
+    /// <summary>Opens the Holm window on this group chat.</summary>
+    void OpenGroupChat(ChatGroup group)
+    {
+        _hubFriend = null;
+        _hubGroup = group;
+        ShowHub("chat");
+        if (_settingsWindow?.ShownView is ChatPage page && page.Group?.Id != group.Id)
+            page.SelectGroup(group);
     }
 
     /// <summary>Sends a text to a friend, as several messages if it's long. Each shows "Sending…" until it's in their inbox.</summary>
@@ -442,36 +468,36 @@ public sealed partial class NotchWindow
         }
     }
 
-    // ───────────── group chat (E2E encrypted) ─────────────
+    // ───────────── group chats ─────────────
 
     bool ReadingGroup(string groupId)
-        => _settingsWindow is { IsActive: true, ShownView: ChatPage page } && page.Group?.Id == groupId;
+        => _settingsWindow is { IsActive: true, IsLocked: false, ShownView: ChatPage page } && page.Group?.Id == groupId;
 
-    void EnsureChatEncryption()
+    static Avalonia.Media.IBrush GroupColorBrush(ChatGroup group)
     {
-        if (!_chats.IsEncryptedAtRest && _friends.ChatStorageKey() is { } key)
-            _chats.EnableEncryption(key);
+        if (FriendProfile.CleanColor(group.Color) is { } hex && Avalonia.Media.Color.TryParse(hex, out var parsed))
+            return new Avalonia.Media.SolidColorBrush(parsed).ToImmutable();
+        return AvatarColor(group.Name);
     }
 
     async Task<ChatGroup?> CreateGroupAsync(string name, IReadOnlyList<Friend> selectedFriends)
     {
         if (ChatGroup.CleanName(name) is not { } cleanName || selectedFriends.Count == 0) return null;
         var me = _friends.EnsureMe();
-        EnsureChatEncryption();
         var members = new List<GroupMember> { GroupMember.FromFriend(me.AsFriend()) };
         foreach (var f in selectedFriends)
             if (members.Count < ChatGroup.MaxMembers && members.All(m => m.Key != f.Key))
                 members.Add(GroupMember.FromFriend(f));
         if (members.Count < 2) return null;
-        var groupColor = AvatarColors[Math.Abs(cleanName.GetHashCode()) % AvatarColors.Length];
+        int hash = 0;
+        foreach (char c in cleanName) hash = hash * 31 + c;
+        var color = AvatarColors[(hash & int.MaxValue) % AvatarColors.Length];
         var group = new ChatGroup
         {
-            Id = Guid.NewGuid().ToString("N"),
+            Id = ChatGroup.NewId(),
             Name = cleanName,
-            Color = $"#{groupColor.R:X2}{groupColor.G:X2}{groupColor.B:X2}",
-            Key = ChatCrypto.NewGroupKey(),
-            KeyEpoch = 1,
-            CreatorKey = me.PublicKey,
+            Color = $"#{color.R:X2}{color.G:X2}{color.B:X2}",
+            Version = 1,
             Members = members,
             Created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
         };
@@ -491,82 +517,78 @@ public sealed partial class NotchWindow
 
     async Task AddGroupMemberAsync(ChatGroup group, Friend friend)
     {
-        if (group.Members.Count >= ChatGroup.MaxMembers || group.Members.Any(m => m.Key == friend.Key)) return;
-        group.Members.Add(GroupMember.FromFriend(friend));
-        group.KeyEpoch++;
-        _chats.SaveGroup(group);
+        if (_chats.GetGroup(group.Id) is not { } current) return;
+        if (current.Members.Count >= ChatGroup.MaxMembers || current.Has(friend.Key) || current.Gone.Contains(friend.Key)) return;
+        current.Members.Add(GroupMember.FromFriend(friend));
+        current.Version++;
+        _chats.SaveGroup(current);
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await _friends.SendGroupInviteAsync(group, cts.Token);
+            await _friends.SendGroupInviteAsync(current, cts.Token);
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException)
         {
-            Diag.Log("Group member add invite failed: " + ex.Message);
+            Diag.Log("Group member invite failed: " + ex.Message);
         }
         _social?.Raise();
     }
 
     async Task LeaveGroupAsync(ChatGroup group)
     {
+        var current = _chats.GetGroup(group.Id) ?? group;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        await _friends.SendGroupLeaveAsync(group, cts.Token);
-        _chats.RemoveGroup(group.Id);
+        await _friends.SendGroupLeaveAsync(current, cts.Token);
+        _chats.LeaveGroup(current.Id);
         _social?.Raise();
     }
 
-    void OnGroupInviteReceived(ChatGroup group, string senderKey)
+    void OnGroupInviteReceived(ChatGroup incoming, string senderKey, bool senderIsFriend)
     {
-        EnsureChatEncryption();
-        var existing = _chats.GetGroup(group.Id);
-        if (existing != null && group.KeyEpoch < existing.KeyEpoch) return;
-        _chats.SaveGroup(group);
+        if (_friends.MyPublicKey is not { } myKey) return;
+        var existing = _chats.GetGroup(incoming.Id);
+        var merged = GroupRules.Merge(existing, incoming, senderKey, myKey, senderIsFriend, _chats.HasLeft(incoming.Id), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        if (merged == null) return;
+        _chats.SaveGroup(merged);
         _social?.Raise();
-        if (existing == null && senderKey != _friends.MyPublicKey && _settings.ChatPopups)
-            ShowPeek(FriendGlyph, $"Added to group “{group.Name}”", $"{group.Members.Count} members · End-to-end encrypted", null, seconds: 5);
+        if (existing == null && senderKey != myKey && _settings.ChatPopups)
+            ShowPeek("\uE716", L10n.Format("Added to group “{0}”", merged.Name), L10n.Format("{0} members · End-to-end encrypted", merged.Members.Count), null, seconds: 5);
     }
 
-    void OnGroupChatReceived(string groupId, string senderKey, string senderName, string messageId, string ciphertext, long sent, bool isGif)
+    void OnGroupChatReceived(string groupId, string senderKey, string senderName, string messageId, string text, long sent, string? gif)
     {
-        if (_chats.GetGroup(groupId) is not { } group) return;
-        if (!group.Members.Any(m => m.Key == senderKey)) return;
-        if (!ChatCrypto.TryDecodeGroupKey(group.Key, out byte[] groupKey)) return;
-        string? plain = ChatCrypto.DecryptGroupMessage(groupKey, groupId, senderKey, messageId, ciphertext);
-        if (plain == null) return;
-        string? gifUrl = isGif ? ChatGif.Clean(plain) : null;
-        string? cleanText = gifUrl ?? ChatText.Clean(plain);
+        if (_chats.GetGroup(groupId) is not { } group || !group.Has(senderKey)) return;
+        string? gifUrl = gif != null ? ChatGif.Clean(gif) : null;
+        string? cleanText = gifUrl ?? ChatText.Clean(text);
         if (cleanText == null) return;
-
+        string displayName = _friends.Find(senderKey)?.Name ?? group.Member(senderKey)?.Name ?? senderName;
         bool reading = ReadingGroup(groupId);
         var msg = new FriendMessage
         {
             Id = messageId, Mine = false, Text = cleanText, Gif = gifUrl, Sent = sent,
-            State = ChatState.Received, SenderKey = senderKey, SenderName = senderName,
+            State = ChatState.Received, SenderKey = senderKey, SenderName = displayName,
         };
         if (!_chats.Add(ChatStore.GroupKey(groupId), msg, unread: !reading)) return;
         if (gifUrl != null) RememberGif(gifUrl);
         if (reading || !_settings.ChatPopups) return;
-        if (_busy || _taskVisible || _sharing || _hiddenForFullscreen)
+        if (_busy || _taskVisible || _sharing || _hiddenForFullscreen || HiddenByChoice)
         {
-            ShowPeek(null, $"{group.Name} · {senderName}", "", null, seconds: 4);
+            ShowPeek(null, $"{group.Name} · {displayName}", "", null, seconds: 4);
             return;
         }
-        string preview = gifUrl != null ? $"{senderName}: Sent a GIF" : $"{senderName}: {cleanText.Replace('\n', ' ')}";
+        string preview = gifUrl != null ? L10n.Format("{0}: Sent a GIF", displayName) : $"{displayName}: {cleanText.Replace('\n', ' ')}";
         if (preview.Length > 80) preview = preview[..80] + "…";
-        ShowTask(FaceText(group.Name), FaceBrush(group.Name), group.Name, preview, null,
-                 ("Reply", () => { HideTask(); ShowHub("chat"); }), ("Dismiss", HideTask), textIcon: true);
+        ShowTask(Initials(group.Name), GroupColorBrush(group), group.Name, preview, null,
+                 (L10n.T("Reply"), () => { HideTask(); OpenGroupChat(group); }), (L10n.T("Dismiss"), HideTask), textIcon: true);
         _taskHide.Interval = TimeSpan.FromSeconds(10);
         _taskHide.Start();
     }
 
-    void OnOwnGroupChatSynced(string groupId, string messageId, string ciphertext, long sent, bool isGif)
+    void OnOwnGroupChatSynced(string groupId, string messageId, string text, long sent, string? gif)
     {
-        if (_chats.GetGroup(groupId) is not { } group || _friends.MyPublicKey is not { } myKey) return;
-        if (!ChatCrypto.TryDecodeGroupKey(group.Key, out byte[] groupKey)) return;
-        string? plain = ChatCrypto.DecryptGroupMessage(groupKey, groupId, myKey, messageId, ciphertext);
-        if (plain == null) return;
-        string? gifUrl = isGif ? ChatGif.Clean(plain) : null;
-        string? cleanText = gifUrl ?? ChatText.Clean(plain);
+        if (_chats.GetGroup(groupId) == null || _friends.MyPublicKey is not { } myKey) return;
+        string? gifUrl = gif != null ? ChatGif.Clean(gif) : null;
+        string? cleanText = gifUrl ?? ChatText.Clean(text);
         if (cleanText == null) return;
         _chats.Add(ChatStore.GroupKey(groupId), new FriendMessage
         {
@@ -577,21 +599,32 @@ public sealed partial class NotchWindow
 
     void OnGroupReactionReceived(string groupId, string senderKey, string messageId, string? emoji)
     {
-        if (_chats.GetGroup(groupId) is not { } group) return;
-        if (!group.Members.Any(m => m.Key == senderKey)) return;
+        if (_chats.GetGroup(groupId) is not { } group || !group.Has(senderKey)) return;
         _chats.SetGroupReaction(groupId, messageId, senderKey, mine: false, emoji);
+    }
+
+    void OnOwnGroupReactionSynced(string groupId, string messageId, string? emoji)
+    {
+        if (_chats.GetGroup(groupId) == null || _friends.MyPublicKey is not { } myKey) return;
+        _chats.SetGroupReaction(groupId, messageId, myKey, mine: true, emoji);
     }
 
     void OnGroupLeaveReceived(string groupId, string memberKey, string memberName)
     {
         if (_chats.GetGroup(groupId) is not { } group) return;
-        if (group.Members.RemoveAll(m => m.Key == memberKey) > 0)
+        if (GroupRules.Leave(group, memberKey))
         {
             _chats.SaveGroup(group);
             _social?.Raise();
         }
     }
 
+    void OnOwnGroupLeaveSynced(string groupId)
+    {
+        if (_chats.GetGroup(groupId) == null && _chats.HasLeft(groupId)) return;
+        _chats.LeaveGroup(groupId);
+        _social?.Raise();
+    }
     void SendGroupChat(ChatGroup group, string text)
     {
         if (ChatGif.FromTyped(text) is { } gif)
@@ -599,8 +632,8 @@ public sealed partial class NotchWindow
             SendGroupGif(group, gif);
             return;
         }
-        EnsureChatEncryption();
-        string? myKey = _friends.EnsureMe().PublicKey;
+        var current = _chats.GetGroup(group.Id) ?? group;
+        string myKey = _friends.EnsureMe().PublicKey;
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         foreach (string part in ChatText.Split(text))
         {
@@ -609,8 +642,8 @@ public sealed partial class NotchWindow
                 Id = Guid.NewGuid().ToString("N"), Mine = true, Text = part, Sent = now,
                 State = ChatState.Sending, SenderKey = myKey,
             };
-            _chats.Add(ChatStore.GroupKey(group.Id), message, unread: false);
-            _ = DeliverGroupAsync(group, message);
+            _chats.Add(ChatStore.GroupKey(current.Id), message, unread: false);
+            _ = DeliverGroupAsync(current, message);
             Achieve(AchievementBook.Messages);
         }
     }
@@ -618,37 +651,33 @@ public sealed partial class NotchWindow
     void SendGroupGif(ChatGroup group, string url)
     {
         if (ChatGif.Clean(url) is not { } clean) return;
-        EnsureChatEncryption();
-        string? myKey = _friends.EnsureMe().PublicKey;
+        var current = _chats.GetGroup(group.Id) ?? group;
+        string myKey = _friends.EnsureMe().PublicKey;
         var message = new FriendMessage
         {
             Id = Guid.NewGuid().ToString("N"), Mine = true, Text = clean, Gif = clean,
             Sent = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), State = ChatState.Sending, SenderKey = myKey,
         };
-        _chats.Add(ChatStore.GroupKey(group.Id), message, unread: false);
+        _chats.Add(ChatStore.GroupKey(current.Id), message, unread: false);
         RememberGif(clean);
-        _ = DeliverGroupAsync(group, message);
+        _ = DeliverGroupAsync(current, message);
         Achieve(AchievementBook.Messages);
     }
 
     void RetryGroupChat(ChatGroup group, FriendMessage message)
     {
         _chats.SetState(ChatStore.GroupKey(group.Id), message.Id, ChatState.Sending);
-        _ = DeliverGroupAsync(group, message);
+        _ = DeliverGroupAsync(_chats.GetGroup(group.Id) ?? group, message);
     }
 
     async Task DeliverGroupAsync(ChatGroup group, FriendMessage message)
     {
         try
         {
-            var me = _friends.EnsureMe();
-            if (!ChatCrypto.TryDecodeGroupKey(group.Key, out byte[] groupKey))
-                throw new IOException("Invalid group encryption key");
-            string payload = message.Gif ?? message.Text;
-            string ciphertext = ChatCrypto.EncryptGroupMessage(groupKey, group.Id, me.PublicKey, message.Id, payload);
+            var current = _chats.GetGroup(group.Id) ?? group;
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await _friends.SendGroupChatAsync(group, message.Id, ciphertext, message.Sent, message.Gif != null, cts.Token);
-            _chats.SetState(ChatStore.GroupKey(group.Id), message.Id, ChatState.Sent);
+            await _friends.SendGroupChatAsync(current, message.Id, message.Text, message.Sent, message.Gif, cts.Token);
+            _chats.SetState(ChatStore.GroupKey(current.Id), message.Id, ChatState.Sent);
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException)
         {
@@ -662,70 +691,90 @@ public sealed partial class NotchWindow
         if (_friends.MyPublicKey is not { } myKey) return;
         string? clean = ChatReaction.Clean(emoji);
         if (!_chats.SetGroupReaction(group.Id, message.Id, myKey, mine: true, clean)) return;
-        _ = Task.Run(async () =>
+        _ = DeliverGroupReactionAsync(group, message.Id, clean);
+    }
+
+    async Task DeliverGroupReactionAsync(ChatGroup group, string messageId, string? emoji)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
         {
             try
             {
+                var current = _chats.GetGroup(group.Id) ?? group;
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                await _friends.SendGroupReactionAsync(group, message.Id, clean, cts.Token);
+                await _friends.SendGroupReactionAsync(current, messageId, emoji, cts.Token);
+                return;
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException)
             {
                 Diag.Log("Group reaction not sent: " + ex.Message);
+                await Task.Delay(TimeSpan.FromSeconds(5));
             }
-        });
+        }
     }
+
+    // ───────────── message edits ─────────────
 
     void EditChat(Friend friend, FriendMessage message, string newText)
     {
         if (ChatText.Clean(newText) is not { } clean) return;
-        if (!_chats.Edit(friend.Key, message.Id, clean)) return;
-        _ = Task.Run(async () =>
+        if (!_chats.Edit(friend.Key, message.Id, clean, byMe: true)) return;
+        _ = DeliverChatEditAsync(friend, message.Id, clean);
+    }
+
+    async Task DeliverChatEditAsync(Friend friend, string messageId, string newText)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
         {
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                await _friends.SendChatEditAsync(friend, message.Id, clean, cts.Token);
+                await _friends.SendChatEditAsync(friend, messageId, newText, cts.Token);
+                return;
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException)
             {
                 Diag.Log("Chat edit not sent: " + ex.Message);
+                await Task.Delay(TimeSpan.FromSeconds(5));
             }
-        });
+        }
     }
 
     void EditGroupChat(ChatGroup group, FriendMessage message, string newText)
     {
         if (ChatText.Clean(newText) is not { } clean) return;
-        if (!ChatCrypto.TryDecodeGroupKey(group.Key, out byte[] groupKey)) return;
-        var me = _friends.EnsureMe();
-        if (!_chats.Edit(ChatStore.GroupKey(group.Id), message.Id, clean)) return;
-        string ciphertext = ChatCrypto.EncryptGroupMessage(groupKey, group.Id, me.PublicKey, message.Id, clean);
-        _ = Task.Run(async () =>
+        if (!_chats.Edit(ChatStore.GroupKey(group.Id), message.Id, clean, byMe: true)) return;
+        _ = DeliverGroupChatEditAsync(group, message.Id, clean);
+    }
+
+    async Task DeliverGroupChatEditAsync(ChatGroup group, string messageId, string newText)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
         {
             try
             {
+                var current = _chats.GetGroup(group.Id) ?? group;
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                await _friends.SendGroupChatEditAsync(group, message.Id, ciphertext, cts.Token);
+                await _friends.SendGroupChatEditAsync(current, messageId, newText, cts.Token);
+                return;
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException)
             {
                 Diag.Log("Group chat edit not sent: " + ex.Message);
+                await Task.Delay(TimeSpan.FromSeconds(5));
             }
-        });
+        }
     }
 
-    void OnGroupChatEditReceived(string groupId, string senderKey, string messageId, string ciphertext)
+    void OnGroupChatEditReceived(string groupId, string senderKey, string messageId, string newText)
     {
-        if (_chats.Groups.FirstOrDefault(g => g.Id == groupId) is not { } group) return;
-        if (!ChatCrypto.TryDecodeGroupKey(group.Key, out byte[] groupKey)) return;
-        if (ChatCrypto.DecryptGroupMessage(groupKey, groupId, senderKey, messageId, ciphertext) is not { } plain) return;
-        _chats.Edit(ChatStore.GroupKey(groupId), messageId, plain);
+        if (_chats.GetGroup(groupId) is not { } group || !group.Has(senderKey)) return;
+        _chats.Edit(ChatStore.GroupKey(groupId), messageId, newText, byMe: false, authorKey: senderKey);
     }
 
-    void OnOwnGroupChatEditSynced(string groupId, string messageId, string ciphertext)
+    void OnOwnGroupChatEditSynced(string groupId, string messageId, string newText)
     {
-        if (_friends.MyPublicKey is not { } myKey) return;
-        OnGroupChatEditReceived(groupId, myKey, messageId, ciphertext);
+        if (_chats.GetGroup(groupId) == null) return;
+        _chats.Edit(ChatStore.GroupKey(groupId), messageId, newText, byMe: true);
     }
 }

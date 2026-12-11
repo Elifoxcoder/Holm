@@ -43,27 +43,25 @@ public sealed partial class NotchWindow
     NotchButton _aiBtn = null!;
     readonly Border _aiIconHost = new() { Width = 18, Height = 18 };
 
-    /// <summary>
-    /// The button at the bottom right of the open notch opens HolyNotch's settings (it was the AI launcher; the AI app is
-    /// still in the right-click menu and Settings › Open notch).
-    /// </summary>
     void BuildAiButton(Panel sound)
     {
-        _aiBtn = new NotchButton(_aiIconHost) { Width = 30, Height = 30, Margin = new Thickness(6, 0, 0, 0) };
-        _aiBtn.Click += () => { SetExpanded(false); OpenSettings(); };
+        _aiBtn = new NotchButton(_aiIconHost) { Width = 30, Height = 30, Margin = new Thickness(6, 0, 0, 0), IsVisible = false };
+        _aiBtn.Click += OpenAi;
         sound.Children.Add(_aiBtn);
         UpdateAiButton();
     }
 
     void UpdateAiButton()
     {
-        _aiBtn.IsVisible = true;
-        _aiIconHost.Child = new TextBlock
+        string? name = AiName();
+        _aiBtn.IsVisible = name != null;
+        if (name == null) return;
+        _aiIconHost.Child = (Control?)AiTile(_settings.Ai ?? "", 18) ?? new TextBlock
         {
-            Text = "", FontFamily = IconFont, FontSize = 18 * 0.85, Foreground = Look.Ink,
+            Text = "", FontFamily = IconFont, FontSize = 18 * 0.85, Foreground = Look.Ink,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTip.SetTip(_aiBtn, "Settings");
+        ToolTip.SetTip(_aiBtn, L10n.T("Open ") + name);
     }
 
     string? AiName() => _settings.Ai == AiCustom
@@ -89,7 +87,7 @@ public sealed partial class NotchWindow
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Diag.Log("AI button: " + ex.GetType().Name);
-            ShowPeek("", "Can't open " + AiName(), "", null);
+            ShowPeek("", L10n.T("Can't open ") + AiName(), "", null);
         }
     }
 
@@ -109,11 +107,11 @@ public sealed partial class NotchWindow
         if (!string.IsNullOrEmpty(_settings.AiPath))
             menu.Items.Add(AiChoice(System.IO.Path.GetFileNameWithoutExtension(_settings.AiPath).Replace("_", "__"), AiCustom, _settings.AiPath));
         menu.Items.Add(new Separator());
-        var pick = new MenuItem { Header = "Choose app…" };
+        var pick = new MenuItem { Header = L10n.T("Choose app…") };
         // After the menu has closed: a dialog from inside the click would open under the closing menu.
         pick.Click += (_, _) => Dispatcher.UIThread.Post(PickAiApp, DispatcherPriority.Background);
         menu.Items.Add(pick);
-        menu.Items.Add(AiChoice("Off", null, _settings.AiPath));
+        menu.Items.Add(AiChoice(L10n.T("Off"), null, _settings.AiPath));
     }
 
     MenuItem AiChoice(string header, string? key, string? path)
@@ -130,9 +128,9 @@ public sealed partial class NotchWindow
         {
             var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "Choose the app the AI button opens", AllowMultiple = false,
+                Title = L10n.T("Choose the app the AI button opens"), AllowMultiple = false,
                 FileTypeFilter = OperatingSystem.IsWindows()
-                    ? new[] { new FilePickerFileType("Apps and shortcuts") { Patterns = new[] { "*.exe", "*.lnk", "*.url", "*.appref-ms" } }, FilePickerFileTypes.All }
+                    ? new[] { new FilePickerFileType(L10n.T("Apps and shortcuts")) { Patterns = new[] { "*.exe", "*.lnk", "*.url", "*.appref-ms" } }, FilePickerFileTypes.All }
                     : new[] { new FilePickerFileType("Apps") { Patterns = new[] { "*.desktop", "*.AppImage", "*" } } },
                 SuggestedStartLocation = OperatingSystem.IsLinux() ? await StorageProvider.TryGetFolderFromPathAsync("/usr/share/applications") : null,
             });
@@ -141,7 +139,7 @@ public sealed partial class NotchWindow
         catch (Exception ex) when (ex is not OutOfMemoryException) { Diag.Log("AI app: " + ex.GetType().Name); }
     }
 
-    static Border? AiTile(string key, double size)
+    internal static Border? AiTile(string key, double size)
     {
         if (AiPresets.FirstOrDefault(preset => preset.Key == key) is not { } preset) return null;
         return new Border

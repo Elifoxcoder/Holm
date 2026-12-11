@@ -1,11 +1,11 @@
 using System;
-using System.IO;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using SkiaSharp;
 using WinNotch;
+using WinNotch.Sharing;
 
 namespace Holm.App;
 
@@ -13,7 +13,9 @@ namespace Holm.App;
 internal static class ImageSecurity
 {
     public const int MaxImageBytes = 8 * 1024 * 1024;
-    public const int MaxAvatarBytes = 1500;
+    public const int MaxAvatarBytes = FriendProfile.MaxPictureBytes;
+    /// <summary>Local profile pictures saved by <see cref="ProfileEditor"/> are 64×64 PNGs and can exceed the note limit.</summary>
+    public const int MaxLocalAvatarBytes = 64 * 1024;
     public const int MaxAvatarSide = 512;
     public const long MaxAvatarPixels = MaxAvatarSide * MaxAvatarSide;
     public const int MaxStreamSide = 8192;
@@ -81,13 +83,13 @@ internal static class ImageSecurity
         }
     }
 
-    public static Bitmap? Avatar(string? base64)
+    public static Bitmap? Avatar(string? base64, int maxBytes = MaxAvatarBytes)
     {
-        if (base64 == null || base64.Length > MaxAvatarBytes * 2) return null;
+        if (base64 == null || maxBytes <= 0 || base64.Length > maxBytes * 2) return null;
         try
         {
             byte[] bytes = Convert.FromBase64String(base64);
-            if (bytes.Length > MaxAvatarBytes) return null;
+            if (bytes.Length > maxBytes) return null;
             using var source = DecodeScaled(bytes, MaxAvatarSide, MaxAvatarPixels, MaxAvatarSide);
             return source == null ? null : ToWriteable(source);
         }

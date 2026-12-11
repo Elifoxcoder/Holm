@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -59,7 +60,7 @@ internal sealed class ChatPage : HubView
 
     string? CurrentKey => _group != null ? ChatStore.GroupKey(_group.Id) : _friend?.Key;
 
-    public ChatPage(SocialContext social, Friend? with)
+    public ChatPage(SocialContext social, Friend? with, ChatGroup? group = null)
     {
         _social = social;
         // One card, split in two: the conversations and the one you're in.
@@ -69,7 +70,7 @@ internal sealed class ChatPage : HubView
         var left = new Grid { Background = ListBack, RowDefinitions = new RowDefinitions("Auto,*") };
         var searchRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Margin = new Thickness(12, 12, 12, 8) };
         var searchHost = new Grid { VerticalAlignment = VerticalAlignment.Center };
-        _search = HubTheme.Field("Search");
+        _search = HubTheme.Field(L10n.T("Search"));
         _search.Padding = new Thickness(30, 6, 6, 6);
         _search.Background = Look.InkA(0x14);
         _search.BorderBrush = Brushes.Transparent;
@@ -81,13 +82,13 @@ internal sealed class ChatPage : HubView
         searchHost.Children.Add(magnifier);
         _search.TextChanged += (_, _) => ShowList();
         searchRow.Children.Add(searchHost);
-        var newGroup = RoundButton(HubTheme.Glyph("\uE716", 14), "New group chat", 34, HubTheme.Card, HubTheme.Selected);
+        var newGroup = RoundButton(HubTheme.Glyph("\uE716", 14), L10n.T("New group chat"), 34, HubTheme.Card, HubTheme.Selected);
         newGroup.VerticalAlignment = VerticalAlignment.Center;
         newGroup.Margin = new Thickness(6, 0, 0, 0);
         newGroup.PointerReleased += (_, e) => { e.Handled = true; ShowCreateGroupFlyout(newGroup); };
         Grid.SetColumn(newGroup, 1);
         searchRow.Children.Add(newGroup);
-        var addFriend = RoundButton(HubTheme.Glyph("", 14), "Add a friend", 34, HubTheme.Card, HubTheme.Selected);
+        var addFriend = RoundButton(HubTheme.Glyph("", 14), L10n.T("Add a friend"), 34, HubTheme.Card, HubTheme.Selected);
         addFriend.VerticalAlignment = VerticalAlignment.Center;
         addFriend.Margin = new Thickness(6, 0, 0, 0);
         addFriend.PointerReleased += (_, e) => { e.Handled = true; social.Open?.Invoke("add", null); };
@@ -118,20 +119,20 @@ internal sealed class ChatPage : HubView
 
         // The message box: attachments on the left, GIF and send on the right.
         var box = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto") };
-        _attach = RoundButton(HubTheme.Glyph("", 14, HubTheme.Dim), "Send files", 30, Brushes.Transparent, HubTheme.Hover);
+        _attach = RoundButton(HubTheme.Glyph("", 14, HubTheme.Dim), L10n.T("Send files"), 30, Brushes.Transparent, HubTheme.Hover);
         _attach.Margin = new Thickness(5, 0, 0, 0);
         _attach.VerticalAlignment = VerticalAlignment.Center;
         _attach.PointerReleased += async (_, e) =>
         {
             e.Handled = true;
             if (_friend is not { } to || TopLevel.GetTopLevel(this)?.StorageProvider is not { } storage) return;
-            var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Choose files to send", AllowMultiple = true });
+            var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions { Title = L10n.T("Choose files to send"), AllowMultiple = true });
             var paths = files.Select(f => f.TryGetLocalPath()).OfType<string>().ToArray();
             if (paths.Length > 0) _social.SendFiles(to, paths);
             _input.Focus();
         };
         box.Children.Add(_attach);
-        var gif = Chip("GIF", "Send a GIF");
+        var gif = Chip("GIF", L10n.T("Send a GIF"));
         gif.Margin = new Thickness(2, 0, 2, 0);
         gif.VerticalAlignment = VerticalAlignment.Center;
         gif.PointerReleased += (_, e) =>
@@ -183,7 +184,7 @@ internal sealed class ChatPage : HubView
         inputHost.Children.Add(_counter);
         Grid.SetColumn(inputHost, 1);
         box.Children.Add(inputHost);
-        _send = RoundButton(HubTheme.Glyph("", 13, HubTheme.OnAccent), "Send (Enter)", 32, HubTheme.Accent, HubTheme.Accent);
+        _send = RoundButton(HubTheme.Glyph("", 13, HubTheme.OnAccent), L10n.T("Send (Enter)"), 32, HubTheme.Accent, HubTheme.Accent);
         _send.Margin = new Thickness(4, 4, 5, 4);
         _send.VerticalAlignment = VerticalAlignment.Bottom;
         _send.PointerReleased += (_, e) => { e.Handled = true; SendInput(); };
@@ -196,20 +197,20 @@ internal sealed class ChatPage : HubView
             MinHeight = 42, Margin = new Thickness(14, 6, 14, 14), Child = box,
         };
         var editRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
-        editRow.Children.Add(HubTheme.Glyph("\uE70F", 12, HubTheme.Accent));
+        editRow.Children.Add(HubTheme.Glyph("\uEDC6", 12, HubTheme.Accent));
         var editStack = new StackPanel { Margin = new Thickness(8, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-        editStack.Children.Add(new TextBlock { Text = "Editing message", FontSize = 11.5, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Accent });
+        editStack.Children.Add(new TextBlock { Text = L10n.T("Editing message"), FontSize = 11.5, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Accent });
         editStack.Children.Add(_editPreview);
         Grid.SetColumn(editStack, 1);
         editRow.Children.Add(editStack);
-        var cancelEdit = RoundButton(HubTheme.Glyph("\uE711", 10, HubTheme.Dim), "Cancel edit (Esc)", 24, Brushes.Transparent, HubTheme.Hover);
+        var cancelEdit = RoundButton(HubTheme.Glyph("\uE711", 10, HubTheme.Dim), L10n.T("Cancel edit (Esc)"), 24, Brushes.Transparent, HubTheme.Hover);
         cancelEdit.PointerReleased += (_, e) => { e.Handled = true; CancelEdit(); };
         Grid.SetColumn(cancelEdit, 2);
         editRow.Children.Add(cancelEdit);
         _editBar = new Border
         {
             Background = HubTheme.Card, BorderBrush = HubTheme.Line, BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 6),
+            CornerRadius = new CornerRadius(HubTheme.Round(12)), Padding = new Thickness(12, 6),
             Margin = new Thickness(14, 4, 14, 0), IsVisible = false, Child = editRow,
         };
         var composerHost = new StackPanel();
@@ -223,7 +224,8 @@ internal sealed class ChatPage : HubView
         _conversationView = new Border { CornerRadius = new CornerRadius(14), ClipToBounds = true, BorderBrush = HubTheme.Line, BorderThickness = new Thickness(1), Child = layout };
 
         RefreshComposer();
-        _friend = with;
+        _friend = group != null ? null : with;
+        _group = group;
         RefreshFriends();
         social.Chats.Changed += OnChanged;
         social.Changed += OnFriendsChanged;
@@ -242,10 +244,12 @@ internal sealed class ChatPage : HubView
         _social.Changed -= OnFriendsChanged;
     }
 
+    bool IsReadingActive => TopLevel.GetTopLevel(this) is Window { IsActive: true } window && window is not SettingsWindow { IsLocked: true };
+
     /// <summary>Marks the shown conversation read when the window comes forward.</summary>
     public void Seen()
     {
-        if (CurrentKey is { } key && TopLevel.GetTopLevel(this) is Window { IsActive: true }) _social.Chats.MarkRead(key);
+        if (CurrentKey is { } key && IsReadingActive) _social.Chats.MarkRead(key);
     }
 
     void OnFriendsChanged() => Dispatcher.UIThread.Post(() => { if (Parent != null) RefreshFriends(); });
@@ -277,22 +281,36 @@ internal sealed class ChatPage : HubView
             return;
         }
 
-        var next = friends.FirstOrDefault(f => f.Key == _friend?.Key)
-            ?? friends.OrderByDescending(f => _social.Chats.Unread(f.Key)).ThenByDescending(f => _social.Chats.Last(f.Key)?.Sent ?? 0).FirstOrDefault();
-        if (next != null)
+        var nextFriend = friends.FirstOrDefault(f => f.Key == _friend?.Key);
+        if (nextFriend != null)
         {
             _input.Text = "";
             Child = _conversationView;
-            Select(next);
+            Select(nextFriend);
+            return;
         }
-        else if (groups.Count > 0)
+
+        // Pick the conversation with the most unread messages or the newest message across friends and groups.
+        Friend? bestFriend = friends.OrderByDescending(f => _social.Chats.Unread(f.Key)).ThenByDescending(f => _social.Chats.Last(f.Key)?.Sent ?? 0).FirstOrDefault();
+        ChatGroup? bestGroup = groups.OrderByDescending(g => _social.Chats.Unread(ChatStore.GroupKey(g.Id))).ThenByDescending(g => _social.Chats.Last(ChatStore.GroupKey(g.Id))?.Sent ?? g.Created).FirstOrDefault();
+        if (bestGroup != null && (bestFriend == null
+            || _social.Chats.Unread(ChatStore.GroupKey(bestGroup.Id)) > _social.Chats.Unread(bestFriend.Key)
+            || (_social.Chats.Unread(ChatStore.GroupKey(bestGroup.Id)) == _social.Chats.Unread(bestFriend.Key)
+                && (_social.Chats.Last(ChatStore.GroupKey(bestGroup.Id))?.Sent ?? bestGroup.Created) > (_social.Chats.Last(bestFriend.Key)?.Sent ?? 0))))
         {
             _input.Text = "";
             Child = _conversationView;
-            SelectGroup(groups[0]);
+            SelectGroup(bestGroup);
+        }
+        else if (bestFriend != null)
+        {
+            _input.Text = "";
+            Child = _conversationView;
+            Select(bestFriend);
         }
         else if (_friend != null || _group != null || Child == null)
         {
+            CancelEdit();
             _friend = null;
             _group = null;
             _header.Child = null;
@@ -301,18 +319,18 @@ internal sealed class ChatPage : HubView
             _bubbles.Clear();
             _shown = ShownAtFirst;
             _input.Text = "";
-            Child = AddFriendPage.EmptyWithAdd(_social, "", "No friends yet", "Send a friend your invite code, or type in theirs. Then chat here.");
+            Child = AddFriendPage.EmptyWithAdd(_social, "", L10n.T("No friends yet"), L10n.T("Send a friend your invite code, or type in theirs. Then chat here."));
         }
     }
 
     ContextMenu FriendMenu(Friend friend)
     {
-        var remove = new MenuItem { Header = "Remove friend…" };
+        var remove = new MenuItem { Header = L10n.T("Remove friend…") };
         remove.Click += (_, _) => Dispatcher.UIThread.Post(() =>
         {
             if (TopLevel.GetTopLevel(this) is SettingsWindow window)
-                window.ShowDialog($"Remove {friend.Name}?", "This removes the friend and deletes your local conversation history.",
-                    ("Cancel", () => { }), ("Remove friend", () => _ = RemoveFriendAsync(friend, window)));
+                window.ShowDialog(L10n.Format("Remove {0}?", friend.Name), "This removes the friend and deletes your local conversation history.",
+                    (L10n.T("Cancel"), () => { }), (L10n.T("Remove friend"), () => _ = RemoveFriendAsync(friend, window)));
         }, DispatcherPriority.Background);
         return new ContextMenu { Items = { remove } };
     }
@@ -320,7 +338,7 @@ internal sealed class ChatPage : HubView
     async System.Threading.Tasks.Task RemoveFriendAsync(Friend friend, SettingsWindow window)
     {
         if (!await _social.Remove(friend) && TopLevel.GetTopLevel(this) == window)
-            window.ShowDialog($"Couldn't notify {friend.Name}", "They may still have you as a friend.", ("OK", () => { }));
+            window.ShowDialog(L10n.Format("Couldn't notify {0}", friend.Name), "They may still have you as a friend.", ("OK", () => { }));
     }
 
     /// <summary>A conversation changed: the page catches up once, after input and drawing.</summary>
@@ -346,7 +364,7 @@ internal sealed class ChatPage : HubView
             var offset = _scroll.Offset;
             ShowMessages(scrollToEnd: atEnd);
             if (!atEnd) _scroll.Offset = offset;
-            if (TopLevel.GetTopLevel(this) is Window { IsActive: true }) _social.Chats.MarkRead(key);
+            if (IsReadingActive) _social.Chats.MarkRead(key);
         }
         ShowList();
     }
@@ -355,6 +373,7 @@ internal sealed class ChatPage : HubView
     {
         if (_friend?.Key != friend.Key || _group != null)
         {
+            CancelEdit();
             _bubbles.Clear();
             _shown = ShownAtFirst;
         }
@@ -372,6 +391,7 @@ internal sealed class ChatPage : HubView
     {
         if (_group?.Id != group.Id || _friend != null)
         {
+            CancelEdit();
             _bubbles.Clear();
             _shown = ShownAtFirst;
         }
@@ -387,20 +407,23 @@ internal sealed class ChatPage : HubView
 
     void BeginEdit(FriendMessage message)
     {
-        if (!message.Mine || message.Gif != null) return;
+        if (!message.Mine || message.Gif != null || message.State != ChatState.Sent) return;
         _editing = message;
         _editPreview.Text = message.Text.Replace('\n', ' ');
         _editBar.IsVisible = true;
         _input.Text = message.Text;
         _input.CaretIndex = _input.Text.Length;
+        RefreshComposer();
         _input.Focus();
     }
 
     void CancelEdit()
     {
+        if (_editing == null) return;
         _editing = null;
         _editBar.IsVisible = false;
         _input.Text = "";
+        RefreshComposer();
     }
 
     void SendInput()
@@ -408,9 +431,9 @@ internal sealed class ChatPage : HubView
         if ((_input.Text ?? "").Trim().Length == 0) return;
         if (_editing is { } editing)
         {
-            string updated = _input.Text!;
-            if (_group != null) _social.EditGroup(_group, editing, updated);
-            else if (_friend != null) _social.Edit(_friend, editing, updated);
+            if (ChatText.Clean(_input.Text) is not { } clean) return;
+            if (_group != null) _social.EditGroup(_group, editing, clean);
+            else if (_friend != null) _social.Edit(_friend, editing, clean);
             CancelEdit();
             return;
         }
@@ -430,9 +453,18 @@ internal sealed class ChatPage : HubView
     {
         string text = _input.Text ?? "";
         bool any = text.Trim().Length > 0;
+        if (_editing != null)
+        {
+            bool fits = any && Encoding.UTF8.GetByteCount(text.Trim()) <= ChatText.MaxBytes;
+            _send.Opacity = fits ? 1 : 0.35;
+            _counter.Foreground = fits ? HubTheme.Faint : HubTheme.Red;
+            _counter.Text = any && !fits ? L10n.T("Too long") : "";
+            return;
+        }
+        _counter.Foreground = HubTheme.Faint;
         _send.Opacity = any ? 1 : 0.35;
         int parts = any ? ChatText.Split(text).Count : 0;
-        _counter.Text = parts > 1 ? $"{parts} messages" : "";
+        _counter.Text = parts > 1 ? L10n.Format("{0} messages", parts) : "";
     }
 
     // ───────────── the conversations ─────────────
@@ -456,11 +488,19 @@ internal sealed class ChatPage : HubView
         }
         if (entries.Count == 0)
         {
-            _list.Children.Add(new TextBlock { Text = $"No chat called “{filter}”", Foreground = HubTheme.Dim, FontSize = 12, Margin = new Thickness(10, 12, 10, 0), TextWrapping = TextWrapping.Wrap });
+            _list.Children.Add(new TextBlock { Text = L10n.Format("No chat called “{0}”", filter), Foreground = HubTheme.Dim, FontSize = 12, Margin = new Thickness(10, 12, 10, 0), TextWrapping = TextWrapping.Wrap });
             return;
         }
         foreach (var entry in entries.OrderByDescending(e => e.Sent).ThenBy(e => e.Name))
             _list.Children.Add(entry.Row);
+    }
+
+    string GroupMemberName(ChatGroup group, string? key, string? fallback)
+    {
+        if (key != null && key == _social.MyKey()) return L10n.T("You");
+        if (key != null && _social.Friends().FirstOrDefault(f => f.Key == key) is { } known) return known.Name;
+        if (key != null && group.Member(key) is { } member) return member.Name;
+        return fallback is { Length: > 0 } ? fallback : L10n.T("Member");
     }
 
     Control GroupRow(ChatGroup group)
@@ -483,16 +523,27 @@ internal sealed class ChatPage : HubView
             Grid.SetColumn(when, 1);
             words.Children.Add(when);
         }
+        Control preview;
         IBrush previewColor = unread > 0 ? Look.Ink : HubTheme.Dim;
-        string senderPrefix = last == null ? "" : last.Mine ? "You: " : (last.SenderName is { Length: > 0 } sn ? sn + ": " : "");
-        string text = last == null ? $"{group.Members.Count} members · End-to-end encrypted"
-                    : last.Gif != null ? senderPrefix + "GIF"
-                    : senderPrefix + last.Text.Replace('\n', ' ');
-        var preview = new TextBlock
+        string senderPrefix = last == null ? "" : last.Mine ? L10n.T("You: ") : GroupMemberName(group, last.SenderKey, last.SenderName) + ": ";
+        if (last?.Gif is { } gif)
         {
-            Text = text, FontSize = 12, Foreground = previewColor, TextTrimming = TextTrimming.CharacterEllipsis,
-            FontWeight = unread > 0 ? FontWeight.SemiBold : FontWeight.Normal, Margin = new Thickness(0, 3, 0, 0),
-        };
+            var line = new StackPanel { Orientation = Orientation.Horizontal };
+            line.Children.Add(GifPlayer.View(gif, 24, 16, 4, animate: false, maxSide: 48));
+            line.Children.Add(new TextBlock { Text = senderPrefix + "GIF", FontSize = 12, Margin = new Thickness(6, 0, 0, 0), Foreground = previewColor, VerticalAlignment = VerticalAlignment.Center });
+            preview = line;
+        }
+        else
+        {
+            string text = last == null ? L10n.Format("{0} members · End-to-end encrypted", group.Members.Count)
+                        : senderPrefix + last.Text.Replace('\n', ' ');
+            preview = new TextBlock
+            {
+                Text = text, FontSize = 12, Foreground = previewColor, TextTrimming = TextTrimming.CharacterEllipsis,
+                FontWeight = unread > 0 ? FontWeight.SemiBold : FontWeight.Normal,
+            };
+        }
+        preview.Margin = new Thickness(0, 3, 0, 0);
         Grid.SetRow(preview, 1);
         words.Children.Add(preview);
         if (unread > 0)
@@ -525,46 +576,73 @@ internal sealed class ChatPage : HubView
 
     ContextMenu GroupMenu(ChatGroup group)
     {
-        var leave = new MenuItem { Header = "Leave group…" };
-        leave.Click += (_, _) => Dispatcher.UIThread.Post(() =>
-        {
-            if (TopLevel.GetTopLevel(this) is SettingsWindow window)
-                window.ShowDialog($"Leave {group.Name}?", "You will leave this group chat and delete its local history.",
-                    ("Cancel", () => { }), ("Leave group", () => _ = _social.LeaveGroup(group)));
-        }, DispatcherPriority.Background);
+        var leave = new MenuItem { Header = L10n.T("Leave group…") };
+        leave.Click += (_, _) => Dispatcher.UIThread.Post(() => ConfirmLeaveGroup(group), DispatcherPriority.Background);
         return new ContextMenu { Items = { leave } };
+    }
+
+    void ConfirmLeaveGroup(ChatGroup group)
+    {
+        if (TopLevel.GetTopLevel(this) is SettingsWindow window)
+            window.ShowDialog(L10n.Format("Leave {0}?", group.Name), L10n.T("You will leave this group chat and delete its local history."),
+                (L10n.T("Cancel"), () => { }), (L10n.T("Leave group"), () => _ = _social.LeaveGroup(group)));
     }
 
     void ShowCreateGroupFlyout(Control target)
     {
         var friends = _social.Friends();
         var panel = new StackPanel { Width = 300, Spacing = 8, Margin = new Thickness(6) };
-        panel.Children.Add(new TextBlock { Text = "New E2E Group Chat", FontSize = 14, FontWeight = FontWeight.SemiBold });
-        var nameBox = HubTheme.Field("Group name");
+        panel.Children.Add(new TextBlock { Text = L10n.T("New group chat"), FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = Look.Ink });
+        var nameBox = HubTheme.Field(L10n.T("Group name"));
+        nameBox.MaxLength = ChatGroup.MaxName;
         panel.Children.Add(nameBox);
 
         var selected = new HashSet<string>(StringComparer.Ordinal);
+        var checkboxes = new List<(string Key, CheckBox Box)>();
         var memberList = new StackPanel { Spacing = 4 };
+        var countLabel = new TextBlock { FontSize = 11, Foreground = HubTheme.Dim };
+        var create = HubTheme.Action(L10n.T("Create group"), primary: true);
+        create.HorizontalAlignment = HorizontalAlignment.Right;
+
+        void RefreshCreate()
+        {
+            countLabel.Text = L10n.Format("{0} / {1} members", selected.Count + 1, ChatGroup.MaxMembers);
+            bool full = selected.Count >= ChatGroup.MaxMembers - 1;
+            foreach (var (key, box) in checkboxes) box.IsEnabled = !full || selected.Contains(key);
+            create.IsEnabled = (nameBox.Text ?? "").Trim().Length > 0 && selected.Count > 0;
+        }
+
         if (friends.Count == 0)
         {
-            memberList.Children.Add(new TextBlock { Text = "Add friends first to create a group.", Foreground = HubTheme.Dim, FontSize = 12 });
+            memberList.Children.Add(new TextBlock { Text = L10n.T("Add friends first to create a group."), Foreground = HubTheme.Dim, FontSize = 12, TextWrapping = TextWrapping.Wrap });
         }
         else
         {
             foreach (var f in friends)
             {
-                var cb = new CheckBox { Content = f.Name, FontSize = 13 };
-                cb.IsCheckedChanged += (_, _) => { if (cb.IsChecked == true) selected.Add(f.Key); else selected.Remove(f.Key); };
+                var friend = f;
+                var cb = new CheckBox { Content = friend.Name, FontSize = 13, Foreground = Look.Ink };
+                cb.IsCheckedChanged += (_, _) =>
+                {
+                    if (cb.IsChecked == true)
+                    {
+                        if (selected.Count < ChatGroup.MaxMembers - 1) selected.Add(friend.Key);
+                        else cb.IsChecked = false;
+                    }
+                    else selected.Remove(friend.Key);
+                    RefreshCreate();
+                };
+                checkboxes.Add((friend.Key, cb));
                 memberList.Children.Add(cb);
             }
         }
         var scroller = HubTheme.Scroller(memberList);
         scroller.MaxHeight = 200;
         panel.Children.Add(scroller);
-
-        var create = HubTheme.Action("Create group", primary: true);
-        create.HorizontalAlignment = HorizontalAlignment.Right;
+        if (friends.Count > 0) panel.Children.Add(countLabel);
         panel.Children.Add(create);
+        nameBox.TextChanged += (_, _) => RefreshCreate();
+        RefreshCreate();
 
         var flyout = new Flyout
         {
@@ -573,7 +651,7 @@ internal sealed class ChatPage : HubView
             Content = new Border
             {
                 Background = HubTheme.Raised, BorderBrush = Look.InkA(0x30), BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(14), Padding = new Thickness(10), Child = panel,
+                CornerRadius = new CornerRadius(HubTheme.Round(14)), Padding = new Thickness(10), Child = panel,
             },
         };
         flyout.FlyoutPresenterClasses.Add("bare");
@@ -595,15 +673,21 @@ internal sealed class ChatPage : HubView
 
     void ShowGroupMembersFlyout(Control target, ChatGroup group)
     {
+        var current = _social.Groups().FirstOrDefault(g => g.Id == group.Id) ?? group;
         var panel = new StackPanel { Width = 280, Spacing = 8, Margin = new Thickness(6) };
-        panel.Children.Add(new TextBlock { Text = $"{group.Name} ({group.Members.Count})", FontSize = 14, FontWeight = FontWeight.SemiBold });
+        panel.Children.Add(new TextBlock { Text = $"{current.Name} ({current.Members.Count})", FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = Look.Ink, TextTrimming = TextTrimming.CharacterEllipsis });
         var list = new StackPanel { Spacing = 4 };
         string? myKey = _social.MyKey();
-        foreach (var m in group.Members)
-            list.Children.Add(new TextBlock { Text = m.Key == myKey ? $"{m.Name} (You)" : m.Name, FontSize = 12.5, Foreground = Look.Ink });
-        panel.Children.Add(list);
+        foreach (var m in current.Members)
+        {
+            string label = m.Key == myKey ? L10n.Format("{0} (You)", m.Name) : GroupMemberName(current, m.Key, m.Name);
+            list.Children.Add(new TextBlock { Text = label, FontSize = 12.5, Foreground = Look.Ink, TextTrimming = TextTrimming.CharacterEllipsis });
+        }
+        var memberScroller = HubTheme.Scroller(list);
+        memberScroller.MaxHeight = 180;
+        panel.Children.Add(memberScroller);
 
-        var addable = _social.Friends().Where(f => group.Members.All(m => m.Key != f.Key)).ToList();
+        var addable = _social.Friends().Where(f => !current.Has(f.Key) && !current.Gone.Contains(f.Key)).ToList();
         var flyout = new Flyout
         {
             Placement = PlacementMode.BottomEdgeAlignedRight,
@@ -611,59 +695,35 @@ internal sealed class ChatPage : HubView
             Content = new Border
             {
                 Background = HubTheme.Raised, BorderBrush = Look.InkA(0x30), BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(14), Padding = new Thickness(10), Child = panel,
+                CornerRadius = new CornerRadius(HubTheme.Round(14)), Padding = new Thickness(10), Child = panel,
             },
         };
         flyout.FlyoutPresenterClasses.Add("bare");
-        if (addable.Count > 0 && group.Members.Count < ChatGroup.MaxMembers)
+        if (addable.Count > 0 && current.Members.Count < ChatGroup.MaxMembers)
         {
             panel.Children.Add(new Border { Height = 1, Background = HubTheme.Line, Margin = new Thickness(0, 4) });
-            panel.Children.Add(new TextBlock { Text = "ADD FRIEND", FontSize = 10.5, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Dim });
+            panel.Children.Add(new TextBlock { Text = L10n.T("ADD FRIEND"), FontSize = 10.5, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Dim });
+            var addList = new StackPanel { Spacing = 4 };
             foreach (var f in addable)
             {
-                var addBtn = HubTheme.Action($"+ {f.Name}");
+                var friendToAdd = f;
+                var addBtn = HubTheme.Action($"+ {friendToAdd.Name}");
                 addBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
-                addBtn.Click += async (_, _) => { flyout.Hide(); await _social.AddGroupMember(group, f); };
-                panel.Children.Add(addBtn);
+                addBtn.Click += async (_, _) => { flyout.Hide(); await _social.AddGroupMember(current, friendToAdd); };
+                addList.Children.Add(addBtn);
             }
+            var addScroller = HubTheme.Scroller(addList);
+            addScroller.MaxHeight = 140;
+            panel.Children.Add(addScroller);
         }
         panel.Children.Add(new Border { Height = 1, Background = HubTheme.Line, Margin = new Thickness(0, 4) });
-        var leaveBtn = HubTheme.Action("Leave group");
+        var leaveBtn = HubTheme.Action(L10n.T("Leave group"));
         leaveBtn.Foreground = HubTheme.Red;
+        foreach (string state in new[] { "PointerOver", "Pressed", "Disabled" }) leaveBtn.Resources["ButtonForeground" + state] = HubTheme.Red;
         leaveBtn.HorizontalAlignment = HorizontalAlignment.Right;
-        leaveBtn.Click += (_, _) =>
-        {
-            flyout.Hide();
-            if (TopLevel.GetTopLevel(this) is SettingsWindow window)
-                window.ShowDialog($"Leave {group.Name}?", "You will leave this group chat and delete its local history.",
-                    ("Cancel", () => { }), ("Leave group", () => _ = _social.LeaveGroup(group)));
-        };
+        leaveBtn.Click += (_, _) => { flyout.Hide(); ConfirmLeaveGroup(current); };
         panel.Children.Add(leaveBtn);
         flyout.ShowAt(target);
-    }
-
-    void ShowEncryptionDialog()
-    {
-        if (TopLevel.GetTopLevel(this) is not SettingsWindow window) return;
-        if (_group is { } group)
-        {
-            string fp = ChatCrypto.TryDecodeGroupKey(group.Key, out var rawKey)
-                ? ChatCrypto.GroupFingerprint(rawKey, group.Id)
-                : "Unavailable";
-            window.ShowDialog("End-to-end encrypted group",
-                $"Messages in “{group.Name}” are encrypted with per-message HKDF-SHA256 + AES-256-GCM keys and distributed over pairwise ECDH P-256 channels. Local chat history is encrypted on disk.\n\nGroup key fingerprint (Epoch {group.KeyEpoch}):\n{fp}",
-                ("OK", () => { }));
-            return;
-        }
-        if (_friend is { } friend)
-        {
-            string safety = _social.MyKey() is { } myKey
-                ? ChatCrypto.SafetyNumber(myKey, friend.Key)
-                : "Unavailable";
-            window.ShowDialog("End-to-end encrypted chat",
-                $"Messages with {friend.Name} are encrypted with ECDH P-256 + AES-256-GCM in transit and encrypted locally on disk.\n\nCompare this safety number with {friend.Name} to verify your connection:\n\n{safety}",
-                ("OK", () => { }));
-        }
     }
 
     Control Row(Friend friend)
@@ -674,7 +734,7 @@ internal sealed class ChatPage : HubView
         row.Children.Add(FaceWithDot(friend, 44));
 
         var words = new Grid { Margin = new Thickness(11, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center, ColumnDefinitions = new ColumnDefinitions("*,Auto"), RowDefinitions = new RowDefinitions("Auto,Auto") };
-        words.Children.Add(WithMigrationBadge(friend, new TextBlock { Text = friend.Name, FontSize = 13.5, FontWeight = unread > 0 ? FontWeight.Bold : FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis }));
+        words.Children.Add(new TextBlock { Text = friend.Name, FontSize = 13.5, FontWeight = unread > 0 ? FontWeight.Bold : FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
         if (last != null)
         {
             var when = new TextBlock
@@ -691,14 +751,13 @@ internal sealed class ChatPage : HubView
         {
             var line = new StackPanel { Orientation = Orientation.Horizontal };
             line.Children.Add(GifPlayer.View(gif, 24, 16, 4, animate: false, maxSide: 48));
-            line.Children.Add(new TextBlock { Text = (last.Mine ? "You: " : "") + "GIF", FontSize = 12, Margin = new Thickness(6, 0, 0, 0), Foreground = previewColor, VerticalAlignment = VerticalAlignment.Center });
+            line.Children.Add(new TextBlock { Text = (last.Mine ? L10n.T("You: ") : "") + "GIF", FontSize = 12, Margin = new Thickness(6, 0, 0, 0), Foreground = previewColor, VerticalAlignment = VerticalAlignment.Center });
             preview = line;
         }
         else
         {
-            string text = FriendIdentity.IsRetired(friend.Server) ? "Unreachable · still on Holm's server"
-                        : last == null ? friend.Status ?? (_social.IsOnline(friend) ? "Active now" : "Say hi 👋")
-                        : (last.Mine ? "You: " : "") + last.Text.Replace('\n', ' ');
+            string text = last == null ? friend.Status ?? (_social.IsOnline(friend) ? L10n.T("Active now") : L10n.T("Say hi 👋"))
+                        : (last.Mine ? L10n.T("You: ") : "") + last.Text.Replace('\n', ' ');
             preview = new TextBlock
             {
                 Text = text, FontSize = 12, Foreground = previewColor, TextTrimming = TextTrimming.CharacterEllipsis,
@@ -736,11 +795,7 @@ internal sealed class ChatPage : HubView
         return item;
     }
 
-    /// <summary>
-    /// The name, and a "Not Migrated" badge beside it while the friend's inbox is still on Holm's server (they haven't
-    /// moved to HolyNotch yet): nothing reaches them until they add you again with a new code.
-    /// </summary>
-    internal static Control WithMigrationBadge(Friend friend, TextBlock name)
+    internal static Control WithMigrationBadge(Friend friend, Control name)
     {
         if (!FriendIdentity.IsRetired(friend.Server)) return name;
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
@@ -750,18 +805,18 @@ internal sealed class ChatPage : HubView
         {
             Background = new SolidColorBrush(Color.FromRgb(0xFF, 0x9F, 0x0A)), CornerRadius = new CornerRadius(6),
             Padding = new Thickness(6, 1, 6, 1), VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock { Text = "Not Migrated", FontSize = 10.5, FontWeight = FontWeight.SemiBold, Foreground = Brushes.Black },
+            Child = new TextBlock { Text = L10n.T("Not Migrated"), FontSize = 10.5, FontWeight = FontWeight.SemiBold, Foreground = Brushes.Black },
         };
-        ToolTip.SetTip(badge, "Still on Holm's server. Ask them to install HolyNotch and send you a new invite code.");
+        ToolTip.SetTip(badge, L10n.T("Still on Holm's server. Ask them to install HolyNotch and send you a new invite code."));
         row.Children.Add(badge);
         return row;
     }
 
     /// <summary>When the last message came, as short as the list has room for: 17:42, Mon, 3 Nov.</summary>
     static string ListTime(DateTime at)
-        => at.Date == DateTime.Today ? at.ToString("t", CultureInfo.CurrentCulture)
-         : at.Date > DateTime.Today.AddDays(-7) ? at.ToString("ddd", CultureInfo.CurrentCulture)
-         : at.ToString("d MMM", CultureInfo.CurrentCulture);
+        => at.Date == DateTime.Today ? at.ToString("t", CultureInfo.CurrentUICulture)
+         : at.Date > DateTime.Today.AddDays(-7) ? at.ToString("ddd", CultureInfo.CurrentUICulture)
+         : at.ToString(L10n.T("d MMM"), CultureInfo.CurrentUICulture);
 
     // ───────────── the one you're in ─────────────
 
@@ -774,15 +829,15 @@ internal sealed class ChatPage : HubView
             gRow.Children.Add(GroupFace(group, 38));
             var gWords = new StackPanel { Margin = new Thickness(11, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
             gWords.Children.Add(new TextBlock { Text = group.Name, FontSize = 15, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-            string memberNames = string.Join(", ", group.Members.Select(m => m.Key == _social.MyKey() ? "You" : m.Name));
-            gWords.Children.Add(new TextBlock { Text = $"{group.Members.Count} members · {memberNames}", FontSize = 11.5, Foreground = HubTheme.Dim, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 1, 0, 0) });
+            string memberNames = string.Join(", ", group.Members.Select(m => GroupMemberName(group, m.Key, m.Name)));
+            gWords.Children.Add(new TextBlock { Text = L10n.Format("{0} members · {1}", group.Members.Count, memberNames), FontSize = 11.5, Foreground = HubTheme.Dim, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 1, 0, 0) });
             Grid.SetColumn(gWords, 1);
             gRow.Children.Add(gWords);
             var gActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var gLock = RoundButton(HubTheme.Glyph("\uE72E", 13, HubTheme.Green), "End-to-end encrypted · Click to verify", 34, Brushes.Transparent, HubTheme.CardStrong);
+            var gLock = RoundButton(HubTheme.Glyph("\uE72E", 13, HubTheme.Green), L10n.T("End-to-end encrypted · Click to verify"), 34, Brushes.Transparent, HubTheme.CardStrong);
             gLock.PointerReleased += (_, e) => { e.Handled = true; ShowEncryptionDialog(); };
             gActions.Children.Add(gLock);
-            var membersBtn = RoundButton(HubTheme.Glyph("\uE716", 14), "Group members & settings", 34, Brushes.Transparent, HubTheme.CardStrong);
+            var membersBtn = RoundButton(HubTheme.Glyph("\uE716", 14), L10n.T("Group members"), 34, Brushes.Transparent, HubTheme.CardStrong);
             membersBtn.Margin = new Thickness(4, 0, 0, 0);
             membersBtn.PointerReleased += (_, e) => { e.Handled = true; ShowGroupMembersFlyout(membersBtn, group); };
             gActions.Children.Add(membersBtn);
@@ -797,27 +852,32 @@ internal sealed class ChatPage : HubView
         row.ContextMenu = FriendMenu(friend);
         row.Children.Add(FaceWithDot(friend, 38));
         var words = new StackPanel { Margin = new Thickness(11, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-        words.Children.Add(WithMigrationBadge(friend, new TextBlock { Text = friend.Name, FontSize = 15, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis }));
+        words.Children.Add(HubTheme.WithRank(new TextBlock { Text = friend.Name, FontSize = 15, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis }, DevRanks.Of(friend.Key)));
         bool online = _social.IsOnline(friend);
-        bool retired = FriendIdentity.IsRetired(friend.Server);
-        string line = retired ? "Unreachable: their inbox is on Holm's server. Ask them for a new invite code."
-                    : online ? "Active now" : "Offline · messages wait about 12 hours";
-        if (friend.Status != null && !retired) line += " · " + friend.Status;
+        string line = online ? L10n.T("Active now") : L10n.T("Offline · messages wait about 12 hours");
+        if (friend.Status != null) line += " · " + friend.Status;
         words.Children.Add(new TextBlock { Text = line, FontSize = 11.5, Foreground = online ? HubTheme.Green : HubTheme.Dim, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 1, 0, 0) });
         Grid.SetColumn(words, 1);
         row.Children.Add(words);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var e2eLock = RoundButton(HubTheme.Glyph("\uE72E", 13, HubTheme.Green), "End-to-end encrypted · Click to verify safety number", 34, Brushes.Transparent, HubTheme.CardStrong);
+        var e2eLock = RoundButton(HubTheme.Glyph("\uE72E", 13, HubTheme.Green), L10n.T("End-to-end encrypted · Click to verify safety number"), 34, Brushes.Transparent, HubTheme.CardStrong);
         e2eLock.PointerReleased += (_, e) => { e.Handled = true; ShowEncryptionDialog(); };
         actions.Children.Add(e2eLock);
         var wave = RoundButton(new TextBlock { Text = "\U0001F44B", FontSize = 15, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
-                               $"Wave at {friend.Name}", 34, Brushes.Transparent, HubTheme.CardStrong);
+                               L10n.Format("Wave at {0}", friend.Name), 34, Brushes.Transparent, HubTheme.CardStrong);
         wave.Margin = new Thickness(4, 0, 0, 0);
         wave.PointerReleased += (_, e) => { e.Handled = true; _social.Wave(friend); };
         actions.Children.Add(wave);
+        if (_social.Call is { } call)
+        {
+            var video = RoundButton(HubTheme.Glyph("", 15), L10n.Format("Video call with {0}", friend.Name), 34, Brushes.Transparent, HubTheme.CardStrong);
+            video.Margin = new Thickness(4, 0, 0, 0);
+            video.PointerReleased += (_, e) => { e.Handled = true; call(friend); };
+            actions.Children.Add(video);
+        }
         if (_social.Stream is { } stream)
         {
-            var share = RoundButton(HubTheme.Glyph("\uE7F4", 14), $"Share your screen with {friend.Name}", 34, Brushes.Transparent, HubTheme.CardStrong);
+            var share = RoundButton(HubTheme.Glyph("\uE7F4", 14), L10n.Format("Share your screen with {0}", friend.Name), 34, Brushes.Transparent, HubTheme.CardStrong);
             share.Margin = new Thickness(4, 0, 0, 0);
             share.PointerReleased += (_, e) => { e.Handled = true; stream(friend); };
             actions.Children.Add(share);
@@ -840,7 +900,7 @@ internal sealed class ChatPage : HubView
         int first = Math.Max(0, messages.Count - _shown);
         if (first > 0)
         {
-            var earlier = Chip("Show earlier messages", $"{first} more");
+            var earlier = Chip(L10n.T("Show earlier messages"), L10n.Format("{0} more", first));
             earlier.HorizontalAlignment = HorizontalAlignment.Center;
             earlier.Margin = new Thickness(0, 14, 0, 4);
             earlier.PointerReleased += (_, e) =>
@@ -855,7 +915,7 @@ internal sealed class ChatPage : HubView
             };
             _messages.Children.Add(earlier);
         }
-        // The face and the friend's/group's name at the top, as messengers start a conversation.
+        // The face and the friend's or group's name at the top, as messengers start a conversation.
         else _messages.Children.Add(_group != null ? GroupWelcome(_group, small: true) : Welcome(_friend!, small: true));
         var used = new HashSet<string>();
         for (int i = first; i < messages.Count; i++)
@@ -883,7 +943,7 @@ internal sealed class ChatPage : HubView
     internal static string BubbleLook(FriendMessage message, bool joinsPrevious, bool joinsNext, bool lastOfMine)
     {
         string grpReacts = message.GroupReactions is { Count: > 0 } gr
-            ? string.Join(",", gr.OrderBy(p => p.Key).Select(p => p.Key + "=" + p.Value))
+            ? string.Join(",", gr.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => p.Key + "=" + p.Value))
             : "";
         return string.Join("\u001F", message.State, message.MyReaction, message.TheirReaction, grpReacts, message.Gif, message.Text, message.Edited, message.Sent, message.SenderName, joinsPrevious, joinsNext, lastOfMine);
     }
@@ -891,6 +951,27 @@ internal sealed class ChatPage : HubView
     static bool Together(FriendMessage? a, FriendMessage? b)
         => a != null && b != null && a.Mine == b.Mine && a.SenderKey == b.SenderKey && b.Sent - a.Sent < GroupSeconds
            && a.MyReaction == null && a.TheirReaction == null && (a.GroupReactions == null || a.GroupReactions.Count == 0); // a reaction pill needs room under its bubble
+
+    void ShowEncryptionDialog()
+    {
+        if (TopLevel.GetTopLevel(this) is not SettingsWindow window) return;
+        if (_group is { } group)
+        {
+            string safety = ChatCrypto.GroupSafetyNumber(group.Id, group.Members.Select(m => m.Key));
+            string body = L10n.Format("Messages in “{0}” are end-to-end encrypted pair by pair (ECDH P-256 + AES-256-GCM) and encrypted locally on disk.\n\nCompare this group safety number with the other members to verify everyone's keys:\n\n{1}", group.Name, safety);
+            window.ShowDialog(L10n.T("End-to-end encrypted group"), body, (L10n.T("Copy"), () => _ = _social.Copy(safety)), (L10n.T("OK"), () => { }));
+            return;
+        }
+        if (_friend is not { } friend) return;
+        string? oneToOne = _social.MyKey() is { } myKey ? ChatCrypto.SafetyNumber(myKey, friend.Key) : null;
+        string oneToOneBody = oneToOne != null
+            ? L10n.Format("Messages with {0} are encrypted with ECDH P-256 + AES-256-GCM in transit and encrypted locally on disk.\n\nCompare this safety number with {0} to verify your connection:\n\n{1}", friend.Name, oneToOne)
+            : L10n.Format("Messages with {0} are encrypted with ECDH P-256 + AES-256-GCM in transit and encrypted locally on disk.", friend.Name);
+        if (oneToOne != null)
+            window.ShowDialog(L10n.T("End-to-end encrypted chat"), oneToOneBody, (L10n.T("Copy"), () => _ = _social.Copy(oneToOne)), (L10n.T("OK"), () => { }));
+        else
+            window.ShowDialog(L10n.T("End-to-end encrypted chat"), oneToOneBody, (L10n.T("OK"), () => { }));
+    }
 
     /// <summary>The top of a conversation: their face, name and a word on how private it is (or a way to start).</summary>
     Control Welcome(Friend friend, bool small = false)
@@ -904,13 +985,13 @@ internal sealed class ChatPage : HubView
         e2eNote.Children.Add(HubTheme.Glyph("\uE72E", 11, HubTheme.Green));
         e2eNote.Children.Add(new TextBlock
         {
-            Text = "End-to-end encrypted · Only you and " + friend.Name + " can read these messages.", FontSize = 11.5, Foreground = HubTheme.Faint,
+            Text = L10n.T("Messages are sealed so only the two of you can read them."), FontSize = 11.5, Foreground = HubTheme.Faint,
             TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
         });
         stack.Children.Add(e2eNote);
         if (!small)
         {
-            var hi = Chip("Say hi 👋", $"Send {friend.Name} a wave");
+            var hi = Chip(L10n.T("Say hi 👋"), L10n.Format("Send {0} a wave", friend.Name));
             hi.HorizontalAlignment = HorizontalAlignment.Center;
             hi.Margin = new Thickness(0, 16, 0, 0);
             hi.PointerReleased += (_, e) => { e.Handled = true; _social.Send(friend, "👋"); };
@@ -930,12 +1011,20 @@ internal sealed class ChatPage : HubView
         e2eNote.Children.Add(HubTheme.Glyph("\uE72E", 11, HubTheme.Green));
         e2eNote.Children.Add(new TextBlock
         {
-            Text = $"End-to-end encrypted group · {group.Members.Count} members", FontSize = 11.5, Foreground = HubTheme.Faint,
+            Text = L10n.Format("End-to-end encrypted group · {0} members", group.Members.Count), FontSize = 11.5, Foreground = HubTheme.Faint,
             TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
         });
         stack.Children.Add(e2eNote);
         return stack;
     }
+
+    static TextBlock TimeLabel(DateTime at) => new()
+    {
+        Text = (at.Date == DateTime.Today ? L10n.T("Today") : at.Date == DateTime.Today.AddDays(-1) ? L10n.T("Yesterday") : at.ToString(L10n.T("ddd d MMM"), CultureInfo.CurrentUICulture))
+               + " " + at.ToString("t", CultureInfo.CurrentUICulture),
+        FontSize = 11, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Faint,
+        HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 6),
+    };
 
     void React(FriendMessage message, string? emoji)
     {
@@ -956,22 +1045,22 @@ internal sealed class ChatPage : HubView
         List<string> emoji;
         int count;
         var who = new List<string>();
-        if (_group != null && message.GroupReactions is { Count: > 0 } gr)
+        if (_group is { } grp && message.GroupReactions is { Count: > 0 } gr)
         {
             emoji = gr.Values.Distinct().ToList();
             count = gr.Count;
             string? myKey = _social.MyKey();
             foreach (var (k, e) in gr)
             {
-                string name = k == myKey ? "You" : _group.Members.FirstOrDefault(m => m.Key == k)?.Name ?? "Member";
-                who.Add(k == myKey ? $"You {e} · click to remove" : $"{name} {e}");
+                if (k == myKey) who.Add(L10n.Format("You {0} · click to remove", e));
+                else who.Add($"{GroupMemberName(grp, k, null)} {e}");
             }
         }
         else
         {
             emoji = new[] { message.TheirReaction, message.MyReaction }.Where(e => e != null).Distinct().Select(e => e!).ToList();
             count = (message.TheirReaction != null ? 1 : 0) + (message.MyReaction != null ? 1 : 0);
-            if (message.MyReaction != null) who.Add($"You {message.MyReaction} · click to remove");
+            if (message.MyReaction != null) who.Add(L10n.Format("You {0} · click to remove", message.MyReaction));
             if (message.TheirReaction != null) who.Add($"{_friend?.Name} {message.TheirReaction}");
         }
         if (emoji.Count == 0) return null;
@@ -1033,37 +1122,38 @@ internal sealed class ChatPage : HubView
             CornerRadius = corners, Padding = gif || big ? new Thickness(0) : new Thickness(13, 8, 13, 9), MaxWidth = 380, Child = content,
             Opacity = message.State == ChatState.Sending ? 0.6 : 1, ClipToBounds = gif,
         };
-        ToolTip.SetTip(bubble, DateTimeOffset.FromUnixTimeSeconds(message.Sent).LocalDateTime.ToString("g", CultureInfo.CurrentCulture));
+        ToolTip.SetTip(bubble, DateTimeOffset.FromUnixTimeSeconds(message.Sent).LocalDateTime.ToString("g", CultureInfo.CurrentUICulture));
         // A double click gives a heart (or takes it away), like a double tap on Instagram.
         bubble.DoubleTapped += (_, e) =>
         {
             e.Handled = true;
             React(message, message.MyReaction == ChatReaction.DoubleClick ? null : ChatReaction.DoubleClick);
         };
-        // Copy, as from any chat, and React.
-        var copy = new MenuItem { Header = gif ? "Copy GIF link" : "Copy" };
+        // Copy, as from any chat, React, and Edit for our own sent text messages.
+        bool canEdit = message.Mine && !gif && message.State == ChatState.Sent;
+        var copy = new MenuItem { Header = gif ? L10n.T("Copy GIF link") : L10n.T("Copy") };
         copy.Click += async (_, _) => { if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard) try { await clipboard.SetTextAsync(message.Gif ?? message.Text); } catch { } };
-        var reactItem = new MenuItem { Header = "React…" };
+        var reactItem = new MenuItem { Header = L10n.T("React…") };
         reactItem.Click += (_, _) => ChatExtras.ShowReactionBar(bubble, _social, message.MyReaction, emoji => React(message, emoji));
         var menu = new ContextMenu();
         menu.Items.Add(reactItem);
-        if (message.Mine && !gif)
+        if (canEdit)
         {
-            var editItem = new MenuItem { Header = "Edit" };
+            var editItem = new MenuItem { Header = L10n.T("Edit") };
             editItem.Click += (_, _) => BeginEdit(message);
             menu.Items.Add(editItem);
         }
         menu.Items.Add(copy);
         bubble.ContextMenu = menu;
 
-        // Hover actions beside the bubble: react (and edit for our own text messages).
+        // Hover actions beside the bubble: react (and edit for our own sent text messages).
         var hoverActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 0), Opacity = 0 };
-        var smiley = RoundButton(HubTheme.Glyph("", 13, HubTheme.Dim), "React", 26, HubTheme.Card, HubTheme.CardStrong);
+        var smiley = RoundButton(HubTheme.Glyph("", 13, HubTheme.Dim), L10n.T("React"), 26, HubTheme.Card, HubTheme.CardStrong);
         smiley.PointerReleased += (_, e) => { e.Handled = true; ChatExtras.ShowReactionBar(bubble, _social, message.MyReaction, emoji => React(message, emoji)); };
         hoverActions.Children.Add(smiley);
-        if (message.Mine && !gif)
+        if (canEdit)
         {
-            var editBtn = RoundButton(HubTheme.Glyph("\uE70F", 12, HubTheme.Dim), "Edit message", 26, HubTheme.Card, HubTheme.CardStrong);
+            var editBtn = RoundButton(HubTheme.Glyph("\uEDC6", 12, HubTheme.Dim), L10n.T("Edit message"), 26, HubTheme.Card, HubTheme.CardStrong);
             editBtn.PointerReleased += (_, e) => { e.Handled = true; BeginEdit(message); };
             hoverActions.Children.Add(editBtn);
         }
@@ -1082,7 +1172,7 @@ internal sealed class ChatPage : HubView
         if (!message.Mine)
         {
             // Their face sits beside the last bubble of their group; the others keep its room.
-            string faceName = _group != null ? (message.SenderName ?? "?") : (_friend?.Name ?? "?");
+            string faceName = _group != null ? GroupMemberName(_group, message.SenderKey, message.SenderName) : (_friend?.Name ?? "?");
             Control face = joinsNext ? new Border { Width = 28 } : SmallFaceByName(faceName, 28);
             face.VerticalAlignment = VerticalAlignment.Bottom;
             face.Margin = new Thickness(0, 0, 8, pill != null ? 14 : 0);
@@ -1100,14 +1190,14 @@ internal sealed class ChatPage : HubView
             HorizontalAlignment = message.Mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
             Margin = new Thickness(0, joinsPrevious ? 2 : 8, 0, 0),
         };
-        if (_group != null && !message.Mine && !joinsPrevious && message.SenderName is { Length: > 0 } senderLabel)
-            stack.Children.Add(new TextBlock { Text = senderLabel, FontSize = 11, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Dim, Margin = new Thickness(38, 0, 0, 2) });
+        if (_group != null && !message.Mine && !joinsPrevious)
+            stack.Children.Add(new TextBlock { Text = GroupMemberName(_group, message.SenderKey, message.SenderName), FontSize = 11, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Dim, Margin = new Thickness(38, 0, 0, 2) });
         stack.Children.Add(line);
         if (message.State == ChatState.Failed)
         {
             var retry = new TextBlock
             {
-                Text = "Not sent · Click to try again", FontSize = 11, Foreground = HubTheme.Red, Cursor = new Cursor(StandardCursorType.Hand),
+                Text = L10n.T("Not sent · Click to try again"), FontSize = 11, Foreground = HubTheme.Red, Cursor = new Cursor(StandardCursorType.Hand),
                 HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 3, 6, 0),
             };
             retry.PointerReleased += (_, _) =>
@@ -1119,10 +1209,10 @@ internal sealed class ChatPage : HubView
         }
         else if (message.State == ChatState.Sending || lastOfMine || message.Edited)
         {
-            string status = message.State == ChatState.Sending ? "Sending…"
-                          : message.Edited && lastOfMine ? "Edited · Sent"
-                          : message.Edited ? "Edited"
-                          : "Sent";
+            string status = message.State == ChatState.Sending ? L10n.T("Sending…")
+                          : message.Edited && lastOfMine ? L10n.T("Edited · Sent")
+                          : message.Edited ? L10n.T("Edited")
+                          : L10n.T("Sent");
             stack.Children.Add(new TextBlock
             {
                 Text = status, FontSize = 10.5, Foreground = HubTheme.Faint,
@@ -1168,13 +1258,13 @@ internal sealed class ChatPage : HubView
         return HubTheme.Face(text, fill, size);
     }
 
-    Control GroupFace(ChatGroup group, double size)
+    static Control GroupFace(ChatGroup group, double size)
     {
-        var (text, fill) = _social.Face(group.Name);
-        if (group.Color != null && Color.TryParse(group.Color, out var c))
-            fill = new SolidColorBrush(c).ToImmutable();
+        IBrush fill = FriendProfile.CleanColor(group.Color) is { } hex && Color.TryParse(hex, out var c)
+            ? new SolidColorBrush(c).ToImmutable()
+            : HubTheme.Accent;
         var grid = new Grid { Width = size, Height = size };
-        grid.Children.Add(HubTheme.Face(text, fill, size));
+        grid.Children.Add(HubTheme.Face(NotchWindow.Initials(group.Name), fill, size));
         grid.Children.Add(new Border
         {
             Width = size * 0.42, Height = size * 0.42, CornerRadius = new CornerRadius(size * 0.21),
@@ -1185,19 +1275,11 @@ internal sealed class ChatPage : HubView
         return grid;
     }
 
-    static TextBlock TimeLabel(DateTime at) => new()
-    {
-        Text = (at.Date == DateTime.Today ? "Today" : at.Date == DateTime.Today.AddDays(-1) ? "Yesterday" : at.ToString("ddd d MMM", CultureInfo.CurrentCulture))
-               + " " + at.ToString("t", CultureInfo.CurrentCulture),
-        FontSize = 11, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Faint,
-        HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 6),
-    };
-
     Control FaceWithDot(Friend friend, double size)
     {
         var (text, fill) = _social.Face(friend.Name);
         var grid = new Grid { Width = size, Height = size };
-        grid.Children.Add(HubTheme.Face(text, fill, size));
+        grid.Children.Add(HubTheme.Ringed(HubTheme.Face(text, fill, size), DevRanks.Of(friend.Key)));
         if (_social.IsOnline(friend))
             grid.Children.Add(new Border
             {

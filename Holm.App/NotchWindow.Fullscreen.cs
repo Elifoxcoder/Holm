@@ -53,12 +53,13 @@ public sealed partial class NotchWindow
             {
                 FinishPositionDrag();
                 _hovered = false;
+                _shownByShortcut = false;
                 _peekActive = false;
                 _live.Stop();
                 ApplyState(animate: false);
                 Hide();
             }
-            else if (!HiddenByChoice) // "Hide the notch": stays hidden after the game too
+            else if (!HiddenByChoice) // "Hide the notch": stays hidden after fullscreen apps too
             {
                 Show();
                 PositionWindow();
@@ -67,7 +68,7 @@ public sealed partial class NotchWindow
             }
             UpdateEqualizer();
         }
-        if (_browserInFront != wasBrowser || (wasFullscreen && !front.Fullscreen)) ApplyState(animate: true);
+        if (_browserInFront != wasBrowser || (wasFullscreen && !front.Fullscreen && !HiddenByChoice)) ApplyState(animate: true);
         // As the WPF app: back above a window that covers it, but not while its menu is open (the menu would flicker).
         if (!_hiddenForFullscreen && !HiddenByChoice && !_menuOpen && TryGetPlatformHandle() is { } top) _platform.KeepOnTop(top.Handle);
         MarkFrontRead();

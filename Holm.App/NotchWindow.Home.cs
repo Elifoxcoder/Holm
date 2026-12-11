@@ -37,20 +37,22 @@ public sealed partial class NotchWindow
         ApplyHomeLayout();
     }, new StartPage.BarTool[]
     {
-        new(HomeLayout.Notes, "Notes", (brush, size) => ToolIcon("", brush, size), () => _settings.Notes, () => _settings.Notes = true),
-        new(HomeLayout.Reminders, "Reminders", (brush, size) => ToolIcon(BellGlyph, brush, size), () => _settings.Reminders,
+        new(HomeLayout.Notes, L10n.T("Notes"), (brush, size) => ToolIcon("", brush, size), () => _settings.Notes, () => _settings.Notes = true),
+        new(HomeLayout.Reminders, L10n.T("Reminders"), (brush, size) => ToolIcon(BellGlyph, brush, size), () => _settings.Reminders,
             () => { _settings.Reminders = true; CheckReminders(); ShowIdleStatus(); }),
-        new(HomeLayout.Calculator, "Calculator", (brush, size) => ToolIcon("", brush, size), () => _settings.Calculator, () => _settings.Calculator = true),
+        new(HomeLayout.Calculator, L10n.T("Calculator"), (brush, size) => ToolIcon("", brush, size), () => _settings.Calculator, () => _settings.Calculator = true),
+        new(HomeLayout.Search, L10n.T("Search the web"), (brush, size) => ToolIcon("", brush, size), () => _settings.WebSearch, () => _settings.WebSearch = true),
         new(HomeLayout.Chats, "Chats", (brush, size) => ToolIcon(ChatsGlyph, brush, size)),
-        new(HomeLayout.Totp, "Authenticator (2FA)", (brush, size) => ToolIcon(TotpGlyph, brush, size), () => _settings.Totp, () => _settings.Totp = true),
-        new(HomeLayout.Clipboard, "Clipboard history", (brush, size) => ToolIcon(ClipboardGlyph, brush, size), () => _settings.ClipboardHistory,
-            DisabledHint: "Enable clipboard recording in Settings › Calls and privacy to use this tool."),
-        new(HomeLayout.Mixer, "Volume per app", (brush, size) => ToolIcon(MixerGlyph, brush, size), () => _settings.AppVolume, () => _settings.AppVolume = true),
+        new(HomeLayout.Totp, L10n.T("Authenticator"), (brush, size) => ToolIcon(TotpGlyph, brush, size), () => _settings.Totp, () => SetTotp(true)),
+        new(HomeLayout.Clipboard, L10n.T("Clipboard history"), (brush, size) => ToolIcon(ClipboardGlyph, brush, size), () => _settings.ClipboardHistory,
+            DisabledHint: L10n.T("Enable clipboard recording in Settings › Calls and privacy to use this tool.")),
+        new(HomeLayout.Mixer, L10n.T("Volume per app"), (brush, size) => ToolIcon(MixerGlyph, brush, size), () => _settings.AppVolume, () => _settings.AppVolume = true),
         // Its button shows only while Claude Code or Codex has been used on this computer.
-        new(HomeLayout.Ai, "AI usage", AiUsageIcon, () => _settings.AiUsage, DisabledHint: "Turn on AI usage below to use this tool."),
-        new(HomeLayout.ColorPicker, "Color picker", (brush, size) => ToolIcon(EyedropperGlyph, brush, size), () => _settings.ColorPicker, () => _settings.ColorPicker = true),
-        new(HomeLayout.Phone, "Your phone", (brush, size) => ToolIcon(CellPhoneGlyph, brush, size), () => _settings.Beam, () => SetBeam(true),
-            DisabledHint: "Sign in to your HolyNotch account here and in the phone app: the phone shows up by itself."),
+        new(HomeLayout.Ai, L10n.T("AI usage"), AiUsageIcon, () => _settings.AiUsage, DisabledHint: L10n.T("Turn on AI usage below to use this tool.")),
+        new(HomeLayout.ColorPicker, L10n.T("Color picker"), (brush, size) => ToolIcon(EyedropperGlyph, brush, size), () => _settings.ColorPicker, () => _settings.ColorPicker = true),
+        new(HomeLayout.Phone, L10n.T("Your phone"), (brush, size) => ToolIcon(CellPhoneGlyph, brush, size), () => _settings.Beam, () => SetBeam(true),
+            DisabledHint: L10n.T("Sign in to your HolyNotch account here and in the phone app: the phone shows up by itself.")),
+        new(HomeLayout.Settings, L10n.T("Settings"), (brush, size) => ToolIcon("", brush, size)),
         new(HomeLayout.Beam, "Beam", (brush, size) => ToolIcon("", brush, size), () => _settings.Beam, () => SetBeam(true)),
     }, StartPageSwitches());
 
@@ -100,9 +102,9 @@ public sealed partial class NotchWindow
     {
         var buttons = new Dictionary<string, Control>
         {
-            [HomeLayout.Notes] = _notesToolBtn, [HomeLayout.Reminders] = _remindersToolBtn, [HomeLayout.Calculator] = _calculatorToolBtn,
+            [HomeLayout.Notes] = _notesToolBtn, [HomeLayout.Reminders] = _remindersToolBtn, [HomeLayout.Calculator] = _calculatorToolBtn, [HomeLayout.Search] = _searchToolBtn,
             [HomeLayout.Chats] = _chatsToolBtn, [HomeLayout.Totp] = _totpToolBtn, [HomeLayout.Beam] = _beamToolBtn, [HomeLayout.Phone] = _phoneToolBtn, [HomeLayout.Clipboard] = _clipboardToolBtn, [HomeLayout.Mixer] = _mixerToolBtn,
-            [HomeLayout.Ai] = _aiToolBtn, [HomeLayout.ColorPicker] = _colorPickerBtn,
+            [HomeLayout.Ai] = _aiToolBtn, [HomeLayout.ColorPicker] = _colorPickerBtn, [HomeLayout.Settings] = _settingsToolBtn,
         };
         var wanted = new List<Control> { _homeToolBtn };
         wanted.AddRange(_home.ToolOrder.Select(tool => buttons[tool]));
@@ -124,6 +126,7 @@ public sealed partial class NotchWindow
         _shelfSection.IsVisible = home;
         _statusSection.IsVisible = !_home.IsHidden(HomeLayout.Status);
         _verityLane.IsVisible = VerityHome; // she shows with the row she's in
+        if (Look.Instrument) PlaceToolBar(_mediaClockHeader.IsVisible);
         PlaceVerityLane();
     }
 

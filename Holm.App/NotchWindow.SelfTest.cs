@@ -5,11 +5,15 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
-using Avalonia.VisualTree;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Holm.Platform;
+using WinNotch;
 using WinNotch.Account;
 using WinNotch.Notify;
 
@@ -39,6 +43,13 @@ public sealed partial class NotchWindow
         {
             Directory.CreateDirectory(folder);
             await Task.Delay(2500);
+            if (Environment.GetEnvironmentVariable("HOLM_SELFTEST_WINTER_ONLY") == "1")
+            {
+                await SnapshotWinterAsync(folder);
+                Console.WriteLine("Winter checks passed.");
+                Dispatcher.UIThread.Post(() => { Close(); Environment.Exit(0); });
+                return;
+            }
             _hovered = false;
             ApplyState(animate: false);
             if (_expandedView.IsVisible)
@@ -97,20 +108,35 @@ public sealed partial class NotchWindow
                 throw new InvalidOperationException("The open notch has the wrong views in layout.");
             FreezeForPicture();
             Snapshot(Path.Combine(folder, "open.png"));
+            CheckColorPickerShortcut();
             CheckWeatherLocationWhilePlaying();
             CheckExpandedVolumeFeedback();
             await CheckWideSpringFrameAsync();
             CheckOpeningContentSteady();
             await CheckVerityPlacementAsync(folder);
             CheckReminderListScrolls();
+            await SnapshotAiUsageAsync(folder);
             // The Beam tool's page: send and receive.
             ShowTool(Tool.Beam);
             ApplyState(animate: false);
             await Task.Delay(800); // the page fades in
             FreezeForPicture();
             Snapshot(Path.Combine(folder, "beam.png"));
+            // The search tool's page: the field and the engines under it. A self-test never saves the switch.
+            bool webSearch = _settings.WebSearch;
+            _settings.WebSearch = true;
+            RefreshToolBar();
+            ShowTool(Tool.Search);
+            ApplyState(animate: false);
+            await Task.Delay(800);
+            FreezeForPicture();
+            Snapshot(Path.Combine(folder, "search.png"));
+            _settings.WebSearch = webSearch;
+            RefreshToolBar();
+            await SnapshotCalculatorAsync(folder);
             ShowTool(Tool.None);
             ApplyState(animate: false);
+            await SnapshotWinterAsync(folder);
             await SnapshotHubAsync(folder);
 
             // The Account page as someone signed out sees it. A self-test never signs in; its account file would sit in the folder.
@@ -148,6 +174,214 @@ public sealed partial class NotchWindow
             exitCode = 1;
         }
         Dispatcher.UIThread.Post(() => { Close(); Environment.Exit(exitCode); });
+    }
+
+    void CheckColorPickerShortcut()
+    {
+        if (_home.IsHidden(HomeLayout.Tools)) return;
+
+        bool expected = _settings.ColorPicker && !_home.IsToolHidden(HomeLayout.ColorPicker);
+        if (_colorPickerBtn.IsEffectivelyVisible != expected)
+            throw new InvalidOperationException("The toolbar color picker does not follow the start page settings.");
+
+        foreach (var button in new[] { _colorPickerBtn, _settingsToolBtn, _beamToolBtn, _aiToolBtn }.Where(b => b.IsEffectivelyVisible))
+        {
+            var center = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), this);
+            var hit = center is { } point ? this.InputHitTest(point) as Visual : null;
+            if (hit == null || (hit != button && !hit.GetVisualAncestors().Contains(button)))
+                throw new InvalidOperationException($"The toolbar button '{ToolTip.GetTip(button)}' at {center} cannot receive a click (hit {hit?.GetType().Name ?? "nothing"}).");
+        }
+    }
+
+    async Task SnapshotWinterAsync(string folder)
+    {
+        var previousMedia = _info;
+        bool mediaEnabled = _settings.MediaControls, animationsEnabled = _settings.Animations;
+        bool expanded = _hovered, verity = _settings.ShowVerity, closedVerity = _settings.VerityInClosedNotch;
+        var timer = _timer;
+        var focumon = _focumon;
+        bool focumonEnabled = _settings.Focumon;
+        bool winterHat = _settings.WinterSidebarHat;
+        var features = _settings.WinterFeatures;
+        var sleighSeen = _settings.WinterSleighSeen;
+        var cover = new RenderTargetBitmap(new PixelSize(32, 32));
+        Closed += (_, _) => cover.Dispose();
+        using (var drawing = cover.CreateDrawingContext())
+            drawing.FillRectangle(Look.VerticalGradient((0xFF284669, 0), (0xFF172236, 1)), new Rect(0, 0, 32, 32));
+
+        _media.Changed -= OnMediaChanged;
+        try
+        {
+            _selfTestWinterNow = new DateTime(2026, 12, 31, 23, 59, 12);
+            _settings.WinterSidebarHat = true;
+            _settings.WinterFeatures = Winter.Defaults;
+            _settings.MediaControls = _settings.Animations = _settings.ShowVerity = true;
+            _info = new MediaInfo
+            {
+                Title = "Winter Lights", IsPlaying = true, Art = cover, Backdrop = cover,
+                CanPlayPause = true, CanPrevious = true, CanNext = true,
+                Accent = Avalonia.Media.Color.FromRgb(78, 148, 212),
+                Position = TimeSpan.FromSeconds(64), Duration = TimeSpan.FromSeconds(192),
+            };
+            RefreshMediaUi();
+            _hovered = true;
+            ApplyState(animate: false);
+            await Task.Delay(800); // the player and its cover wash fade in
+            _hovered = true;
+            ApplyState(animate: false);
+            FreezeForPicture();
+            UpdateMediaClock(WinterNow);
+            if (!_mediaPanel.IsEffectivelyVisible || _snowfall?.IsEffectivelyVisible != true
+                || _snowfall.ZIndex <= Math.Max(_artLayerA.ZIndex, _artLayerB.ZIndex))
+                throw new InvalidOperationException("Snow should be visible over the cover while media is playing in the expanded notch.");
+            if (!_progress.Frosted || !_verityLane.Face.WearsSantaHat || _snowfall.Scene is not { Flakes: > 0, Lights: true, SnowTrim: true, Moving: true })
+                throw new InvalidOperationException("The winter player is missing its frosted bar, Verity's hat, lights or snow.");
+            Snapshot(Path.Combine(folder, "snow.png"));
+
+            _settings.Animations = false;
+            _settings.VerityInClosedNotch = true;
+            _hovered = false;
+            ApplyState(animate: false);
+            UpdateLayout();
+            if (!_verityCompact.IsEffectivelyVisible || !_verityCompact.WearsSantaHat)
+                throw new InvalidOperationException("Verity should also wear the Santa hat in the closed player.");
+            Snapshot(Path.Combine(folder, "winter-verity-compact.png"));
+            _hovered = true;
+
+            _info = null;
+            _timer = new Countdown(TimeSpan.FromMinutes(25), DateTime.UtcNow);
+            ShowTimer();
+            RefreshMediaUi();
+            SetClockView(true, animate: false);
+            ApplyState(animate: false);
+            await Dispatcher.UIThread.InvokeAsync(UpdateLayout, DispatcherPriority.Render);
+            if (!_largeWinterVillage.IsEffectivelyVisible || !_largeWinterCountdown.IsEffectivelyVisible
+                || _largeWinterCountdown.Text != L10n.Format("New Year in {0}", "00:00:48") || !_timerRowCandle.IsVisible)
+                throw new InvalidOperationException("The winter clock is missing its countdown, village or timer candle.");
+            if (_snowfall.Scene is not { Visible: true, Moving: false })
+                throw new InvalidOperationException("Winter decorations should be still when animations are off.");
+            Snapshot(Path.Combine(folder, "winter-clock.png"));
+
+            _focumon = new FocumonStatus("Test", null, FocumonPhase.Focus, true, DateTime.UtcNow.AddMinutes(5), DateTime.UtcNow);
+            _settings.Focumon = true;
+            RefreshFocumonCandle();
+            if (!_focumonCandle.IsVisible) throw new InvalidOperationException("The Focumon timer is missing its candle.");
+            SetClockView(false, animate: false);
+
+            _selfTestWinterNow = new DateTime(2027, 1, 1, 0, 0, 3);
+            ApplyState(animate: false);
+            if (!_snowfall.Scene.Sparkle || _snowfall.Scene.Flakes != 0)
+                throw new InvalidOperationException("The new year should start with a sparkle.");
+
+            _selfTestWinterNow = new DateTime(2026, 12, 24, 18, 0, 0);
+            _settings.WinterSleighSeen = null;
+            ApplyState(animate: false);
+            if (_sleighUntil == null || _settings.WinterSleighSeen != new DateOnly(2026, 12, 24))
+                throw new InvalidOperationException("The Christmas Eve sleigh didn't run.");
+            _hovered = false;
+            ApplyState(animate: false);
+            _hovered = true;
+            ApplyState(animate: false);
+            if (_sleighUntil != null) throw new InvalidOperationException("The Christmas Eve sleigh ran twice.");
+
+            ShowTask("\uE724", ShareBlue, "Sending test file", "50%", 0.5, null, null, beamTransfer: true);
+            if (!ReferenceEquals(_taskProgress.Fill, Holm.App.Controls.WinterArt.Ribbon))
+                throw new InvalidOperationException("The Beam transfer is missing its ribbon.");
+            HideTask();
+            await CheckWinterSettingsAsync(folder);
+        }
+        finally
+        {
+            if (_settingsWindow?.Page == "winter") _settingsWindow.Close();
+            _selfTestWinterNow = null;
+            _settings.WinterSidebarHat = winterHat;
+            _settings.WinterFeatures = features;
+            _settings.WinterSleighSeen = sleighSeen;
+            _settings.ShowVerity = verity;
+            _settings.VerityInClosedNotch = closedVerity;
+            _timer = timer;
+            _focumon = focumon;
+            _settings.Focumon = focumonEnabled;
+            ShowTimer();
+            _settings.MediaControls = mediaEnabled;
+            _settings.Animations = animationsEnabled;
+            _info = previousMedia;
+            _hovered = expanded;
+            _media.Changed += OnMediaChanged;
+            RefreshMediaUi();
+            ApplyState(animate: false);
+        }
+    }
+
+    async Task CheckWinterSettingsAsync(string folder)
+    {
+        ShowHub("winter");
+        await Task.Delay(400);
+        var hub = _settingsWindow ?? throw new InvalidOperationException("Winter settings didn't open.");
+        var controls = hub.GetVisualDescendants().OfType<Control>().Where(c => c.IsEffectivelyVisible).ToArray();
+        var hat = controls.OfType<Holm.App.Controls.SantaHat>().Single();
+        var backdrop = controls.OfType<Holm.App.Controls.Snowfall>().Single();
+        var snowflake = controls.OfType<Avalonia.Controls.Shapes.Path>()
+            .SingleOrDefault(c => ReferenceEquals(c.Data, Holm.App.Controls.WinterArt.Snowflake));
+        var switches = controls.OfType<ToggleSwitch>().ToArray();
+        var apply = controls.OfType<Button>().Single(b => Equals(b.Content, L10n.T("Apply")));
+        if (switches.Length != Enum.GetValues<WinterFeature>().Length || switches.Any(s => !s.IsOn)
+            || controls.OfType<ComboBox>().Any() || snowflake == null || !hat.IsEffectivelyVisible)
+            throw new InvalidOperationException("Winter should show a sidebar snowflake, a Santa hat and individual switches.");
+        if (hat.HorizontalAlignment != Avalonia.Layout.HorizontalAlignment.Left || hat.Width != 38
+            || hat.RenderTransform is not Avalonia.Media.ScaleTransform { ScaleX: -1, ScaleY: 1 })
+            throw new InvalidOperationException("The larger Santa hat should face left over the existing sidebar logo.");
+        if (backdrop.IsHitTestVisible || backdrop.Scene is not { Flakes: > 0, SnowTrim: true, Lights: true, Moving: false })
+            throw new InvalidOperationException("Settings should show the shared snow, bulbs and trim, including in reduced motion.");
+
+        hub.Navigate("general");
+        await Task.Delay(150); // let the new page join the visual tree
+        hub.UpdateLayout();
+        var animations = hub.GetVisualDescendants().OfType<ToggleSwitch>()
+            .Single(s => s.IsEffectivelyVisible && AutomationProperties.GetName(s) == L10n.T("Animations"));
+        animations.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+        apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (!backdrop.IsEffectivelyVisible || !backdrop.Scene.Moving)
+            throw new InvalidOperationException("The shared effects should animate on other Settings pages when animations are enabled.");
+        hub.Navigate("winter");
+        await Task.Delay(150);
+        hub.UpdateLayout();
+
+        using var picture = new RenderTargetBitmap(new PixelSize((int)hub.Bounds.Width, (int)hub.Bounds.Height));
+        picture.Render(hub);
+        picture.Save(Path.Combine(folder, "winter-settings.png"), new PngBitmapEncoderOptions());
+
+        var snow = switches.Single(s => AutomationProperties.GetName(s) == L10n.T("Falling snow"));
+        snow.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+        switches.Single(s => AutomationProperties.GetName(s) == L10n.T("Santa hat"))
+            .RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+        apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (_settings.WinterFeatures.HasFlag(WinterFeature.Snowfall) || _settings.WinterSidebarHat || hat.IsEffectivelyVisible
+            || backdrop.Scene is not { Flakes: 0, SnowTrim: true, Lights: true, Moving: false })
+            throw new InvalidOperationException("The falling snow, trim, bulbs and sidebar hat switches should work independently.");
+        if (!_verityLane.Face.WearsSantaHat)
+            throw new InvalidOperationException("The sidebar hat switch must leave Verity's Santa hat on.");
+
+        switches.Single(s => AutomationProperties.GetName(s) == L10n.T("Verity's Santa hat"))
+            .RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+        apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (_settings.WinterFeatures.HasFlag(WinterFeature.VerityHat) || _verityIdle.WearsSantaHat
+            || _verityCompact.WearsSantaHat || _verityLane.Face.WearsSantaHat)
+            throw new InvalidOperationException("Verity's Santa hat switch should turn off the hat in every notch view.");
+
+        var lights = switches.Single(s => AutomationProperties.GetName(s) == L10n.T("Warm string lights"));
+        lights.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+        apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var trimOnly = backdrop.Scene;
+        if (trimOnly is not { Flakes: 0, SnowTrim: true, Lights: false })
+            throw new InvalidOperationException("Turning off the light bulbs should leave the snow trim.");
+
+        hub.Close();
+        if (backdrop.Scene.Visible) throw new InvalidOperationException("Closing Settings should stop its decorative scene.");
+        _hovered = true;
+        ApplyState(animate: false);
+        if (!_winterVillage.IsVisible || _snowfall?.Scene != trimOnly)
+            throw new InvalidOperationException("The expanded notch should pick up the same changes made in Settings.");
     }
 
     void CheckWeatherLocationWhilePlaying()
@@ -351,6 +585,32 @@ public sealed partial class NotchWindow
         }
     }
 
+    /// <summary>The calculator typed and as a keypad, each without and with the scientific keys, a sum under way.</summary>
+    async Task SnapshotCalculatorAsync(string folder)
+    {
+        bool keypad = _settings.CalculatorKeypad, scientific = _settings.CalculatorScientific; // a self-test never saves them
+        _calcBox.Text = "sqrt(2) × 3! + 15%";
+        foreach (string key in "1 2 + 3 *".Split(' ')) _keypad.Press(key); // × stays lit
+        foreach (var (picture, pad, keys) in new[]
+                 {
+                     ("calculator.png", false, false), ("calculator-scientific.png", false, true),
+                     ("calculator-keypad.png", true, false), ("calculator-keypad-scientific.png", true, true),
+                 })
+        {
+            _settings.CalculatorKeypad = pad;
+            _settings.CalculatorScientific = keys;
+            ShowTool(Tool.Calculator);
+            ApplyState(animate: false);
+            await Task.Delay(800); // the page fades in
+            FreezeForPicture();
+            Snapshot(Path.Combine(folder, picture));
+        }
+        _settings.CalculatorKeypad = keypad;
+        _settings.CalculatorScientific = scientific;
+        _calcBox.Text = "";
+        _keypad.Press("C");
+    }
+
     void CheckReminderListScrolls()
     {
         var due = DateTime.UtcNow.AddDays(1);
@@ -372,6 +632,85 @@ public sealed partial class NotchWindow
             foreach (var reminder in added) _reminders.Remove(reminder.Id);
             ShowTool(Tool.None);
             ShowReminderRows();
+        }
+    }
+
+    async Task SnapshotAiUsageAsync(string folder)
+    {
+        var now = DateTime.UtcNow;
+        var previous = _aiUsage;
+        bool enabled = _settings.AiUsage;
+        var noSessions = Array.Empty<AiSession>();
+        try
+        {
+            _settings.AiUsage = true;
+            var antigravity = new AiUsageSnapshot(AiTool.Antigravity, null, "", null, 0, noSessions)
+            {
+                IsLimit = true,
+                LocalUsage = new AiLocalUsage(102200, 8, 7),
+                Limits = new[]
+                {
+                    new AiUsageLimit(8, 10080, now.AddDays(6)) { Group = "Gemini Models" },
+                    new AiUsageLimit(23, 300, now.AddHours(4)) { Group = "Gemini Models" },
+                    new AiUsageLimit(50, 10080, now.AddDays(6)) { Group = "Claude and GPT models" },
+                    new AiUsageLimit(100, 300, now.AddHours(4)) { Group = "Claude and GPT models" },
+                },
+            };
+            ShowAiUsage(new[]
+            {
+                new AiUsageSnapshot(AiTool.ClaudeCode, 24, "", now.AddHours(3), 1200, noSessions),
+                new AiUsageSnapshot(AiTool.Codex, 15, "", now.AddDays(3), 0, new[] { new AiSession(AiTool.Codex, "WinNotch", null, now) })
+                {
+                    IsLimit = true, Limits = new[] { new AiUsageLimit(15, 10080, now.AddDays(3)) },
+                },
+                antigravity,
+                new AiUsageSnapshot(AiTool.GeminiCli, null, "", null, 0, noSessions) { LocalUsage = new AiLocalUsage(4800, 0, 1) },
+                new AiUsageSnapshot(AiTool.GitHubCopilot, null, "", null, 0, noSessions) { LocalUsage = new AiLocalUsage(9200, 2, 1) },
+                new AiUsageSnapshot(AiTool.Pi, null, "", null, 0, noSessions) { LocalUsage = new AiLocalUsage(2600, 1, 1) },
+            });
+            ShowTool(Tool.Ai);
+            ApplyState(animate: false);
+            await Task.Delay(350);
+            FreezeForPicture();
+            Snapshot(Path.Combine(folder, "ai-usage.png"));
+            var labels = _aiPage.GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text).ToArray();
+            if (!labels.Contains(L10n.T("Gemini Models")) || !labels.Contains(L10n.T("Claude and GPT models"))
+                || labels.Count(text => text == L10n.T("Weekly limit")) != 3 || labels.Count(text => text == L10n.T("5-hour limit")) != 2
+                || !labels.Contains(L10n.Format("{0:0}% used", 100)) || _aiPage.Extent.Height <= _aiPage.Viewport.Height)
+                throw new InvalidOperationException("AI usage must display each reported limit and scroll when more providers are present.");
+            string quotaProviderTokens = L10n.Format("{0:N0}", 102200);
+            if (!labels.Contains(L10n.Format("{0:N0} tokens · 24 h", 4800))
+                || labels.Any(text => text?.Contains(quotaProviderTokens, StringComparison.Ordinal) == true))
+                throw new InvalidOperationException("The token count belongs in the header only when quota information is unavailable.");
+            if (_aiPage.Content is not StackPanel page || page.Children.Skip(1).Count(section => section is StackPanel card
+                && card.Children[0] is DockPanel header && header.Children[0] is Grid { Width: 34 }) != _aiUsage.Count
+                || _aiPage.GetVisualDescendants().OfType<Holm.App.Controls.NotchButton>().Any())
+                throw new InvalidOperationException("AI usage must show an icon for each provider and have no setup or account buttons.");
+            var quotaTitle = page.GetVisualDescendants().OfType<TextBlock>().Single(text => text.Text == "Antigravity");
+            if (quotaTitle.TranslatePoint(default, page) is { } at)
+            {
+                _aiPage.Offset = new Vector(0, Math.Max(0, at.Y - 10));
+                FreezeForPicture();
+                Snapshot(Path.Combine(folder, "ai-usage-antigravity.png"));
+            }
+            _aiPage.Offset = new Vector(0, _aiPage.Extent.Height);
+            if (_aiPage.Offset.Y <= 0) throw new InvalidOperationException("The AI usage page did not scroll.");
+            FreezeForPicture();
+            Snapshot(Path.Combine(folder, "ai-usage-scrolled.png"));
+
+            _aiPage.Offset = default;
+            ShowAiUsage(new[] { antigravity with { IsLimit = false, Limits = Array.Empty<AiUsageLimit>() } });
+            var localOnlyPage = (Control)_aiPage.Content!;
+            var localOnlyLabels = localOnlyPage.GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text).ToArray();
+            if (!localOnlyLabels.Contains(L10n.T("Live limits unavailable")) || localOnlyLabels.Contains(L10n.T("5-hour limit")))
+                throw new InvalidOperationException("AI usage must explain unavailable live limits without drawing quota bars from token counts.");
+        }
+        finally
+        {
+            _aiPage.Offset = default;
+            ShowTool(Tool.None);
+            _settings.AiUsage = enabled;
+            ShowAiUsage(previous);
         }
     }
 
@@ -498,7 +837,7 @@ public sealed partial class NotchWindow
         StopTween(_clockBig, "roll-fade");
         _clockBig.RenderTransform = null;
         _clockBig.Opacity = 1;
-        _dateText.Text = "Monday, November 16";
+        _dateText.Text = WinNotch.BigClock.FormatDate(new DateTime(2026, 11, 16));
         _volSlider.Value = 0.5;
         _volSlider.Opacity = 1;
         UpdateVolumeIcon(0.5, false);

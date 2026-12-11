@@ -9,8 +9,21 @@ public class FriendInviteTests
     static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
     [Fact]
+    public void A_new_inbox_is_named_after_its_read_token_and_an_old_one_keeps_its_token()
+    {
+        Assert.Equal("wnf-zhz2d6o4y72a2pia7ohfmpfsrb", FriendIdentity.InboxFor(new string('o', 43))); // same as relay/src/notes.js
+        using var fresh = FriendIdentity.Create("Lena", null);
+        Assert.Equal(fresh.Topic, FriendIdentity.InboxFor(fresh.RelayReadToken));
+        using var key = System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        using var old = new FriendIdentity("Max", "wnf-" + new string('a', 26), null, key);
+        Assert.NotEqual(old.Topic, FriendIdentity.InboxFor(old.RelayReadToken));
+        Assert.Equal(43, old.RelayReadToken.Length);
+    }
+
+    [Fact]
     public void A_new_code_is_short_and_reads_back_as_itself()
     {
+        Assert.Equal(8, FriendInvite.Length);
         for (int i = 0; i < 200; i++)
         {
             string code = FriendInvite.New();
@@ -181,6 +194,50 @@ public class FriendInviteTests
         Assert.Null(plain!.Invite);
         var junk = FriendNotes.Open(lena, FriendNotes.Seal(noah, lena.AsFriend(), request with { Invite = "not a proof" }), out _);
         Assert.Null(junk!.Invite);
+    }
+
+    [Fact]
+    public void New_notes_have_authenticated_nonces_and_old_notes_use_a_canonical_sealed_hash()
+    {
+        using var noah = FriendIdentity.Create("Noah", null);
+        using var lena = FriendIdentity.Create("Lena", null);
+        var note = new FriendNote(FriendNoteKind.Chat, "Noah", Now, Text: "hi", MessageId: Guid.NewGuid().ToString("N"),
+                                  Nonce: "note-nonce-123456");
+        string first = FriendNotes.Seal(noah, lena.AsFriend(), note);
+        string again = FriendNotes.Seal(noah, lena.AsFriend(), note);
+        var opened = FriendNotes.Open(lena, first, out _)!;
+        var repeated = FriendNotes.Open(lena, again, out _)!;
+
+        Assert.StartsWith("wnf1 ", first);
+        Assert.Equal(note.Nonce, opened.Nonce);
+        Assert.Equal(opened.Nonce, repeated.Nonce);
+        Assert.Equal(FriendNotes.ReplayId(first, opened), FriendNotes.ReplayId(again, repeated));
+
+        string legacy = FriendNotes.SealWithoutNonce(noah, lena.AsFriend(), note);
+        var old = FriendNotes.Open(lena, legacy, out _)!;
+        Assert.Null(old.Nonce);
+        Assert.StartsWith("h:", FriendNotes.ReplayId(legacy, old));
+        Assert.Equal(FriendNotes.ReplayId(legacy, old), FriendNotes.ReplayId(legacy, old));
+
+        string[] outer = legacy.Split(' ');
+        string paddedKey = outer[1] + new string('=', (4 - outer[1].Length % 4) % 4);
+        Assert.Equal(FriendIdentity.FromBase64Url(outer[1]), FriendIdentity.FromBase64Url(paddedKey));
+        string padded = outer[0] + " " + paddedKey + " " + outer[2];
+        Assert.NotEqual(legacy, padded);
+        var paddedNote = FriendNotes.Open(lena, padded, out _)!;
+        Assert.Equal(FriendNotes.ReplayId(legacy, old), FriendNotes.ReplayId(padded, paddedNote));
+        Assert.NotEqual(FriendNotes.ReplayId(first, opened), FriendNotes.ReplayId(legacy, old));
+    }
+
+    [Fact]
+    public void Sender_time_has_a_bounded_future_skew_and_retention_bounded_past()
+    {
+        long now = Now;
+        Assert.True(FriendNotes.IsSentTimePlausible(now, now));
+        Assert.True(FriendNotes.IsSentTimePlausible(now + 300, now));
+        Assert.True(FriendNotes.IsSentTimePlausible(now - 7 * 24 * 60 * 60 - 300, now));
+        Assert.False(FriendNotes.IsSentTimePlausible(now + 301, now));
+        Assert.False(FriendNotes.IsSentTimePlausible(now - 7 * 24 * 60 * 60 - 301, now));
     }
 }
 

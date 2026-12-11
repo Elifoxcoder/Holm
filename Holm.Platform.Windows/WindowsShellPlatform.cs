@@ -45,7 +45,7 @@ public sealed class WindowsShellPlatform : IShellPlatform
         return Path.Combine(windowsFolder, "explorer.exe");
     }
 
-    public string SystemDrive() => System.IO.Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+    public string SystemDrive() => Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
 
     public void OpenStorage() => Open("ms-settings:storagesense");
 

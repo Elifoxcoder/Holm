@@ -275,14 +275,14 @@ internal sealed partial class HandyBridge : IDisposable
         && uri.Host == "github.com" && uri.IsDefaultPort && uri.AbsoluteUri.StartsWith(DownloadPrefix, StringComparison.Ordinal)
         && uri.AbsolutePath.EndsWith("_x64-setup.exe", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Downloads the installer to Holm's private temp folder and returns its path. Runs nothing.</summary>
-    /// <param name="sha256">The digest GitHub lists for it. Missing, malformed or mismatched bytes are refused.</param>
+    /// <summary>Downloads the installer to a fresh folder under Holm's private temp folder and returns its path. Runs nothing.</summary>
+    /// <param name="sha256">The required SHA-256 digest GitHub lists for it: a missing, malformed or mismatched digest is refused.</param>
     public static async Task<string> DownloadInstallerAsync(HttpClient http, string url, string sha256, CancellationToken ct)
     {
         if (!TryNormalizeSha256(sha256, out string expected)) throw new InvalidDataException("Handy's release has no valid SHA-256 digest.");
         if (!IsTrustedDownload(url)) throw new InvalidDataException("That is not a Handy release download.");
-        string folder = Path.Combine(PrivateStorage.TempFolder("handy"), Guid.NewGuid().ToString("N"));
-        PrivateStorage.EnsureFolder(folder);
+        string folder = Path.Combine(SecurityGuards.GetPrivateTempDirectory("handy"), Guid.NewGuid().ToString("N"));
+        SecurityGuards.EnsurePrivateDirectory(folder);
         string path = Path.Combine(folder, "Handy-x64-setup.exe");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(15));
@@ -293,7 +293,7 @@ internal sealed partial class HandyBridge : IDisposable
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength > MaxInstallerBytes) throw new InvalidDataException("The Handy installer is too large.");
             await using (var input = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false))
-            await using (var output = PrivateStorage.CreateFile(path, useAsync: true, bufferSize: 64 * 1024))
+            await using (var output = SecurityGuards.OpenNewPrivateFile(path, useAsync: true))
                 if (await CopyBoundedAsync(input, output, MaxInstallerBytes, timeout.Token).ConfigureAwait(false) == 0)
                     throw new InvalidDataException("The Handy installer download was empty.");
             await VerifyInstallerAsync(path, expected, timeout.Token).ConfigureAwait(false);

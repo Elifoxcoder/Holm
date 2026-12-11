@@ -28,7 +28,7 @@ public sealed partial class NotchWindow
 {
     const string ClipboardGlyph = "";
     const int MaxClipPixels = 40_000_000;
-    static readonly string ClipFolder = PrivateStorage.TempFolder("Clipboard");
+    static string ClipFolder => SecurityGuards.GetPrivateTempDirectory("Clipboard");
     const string PasteKeys = "Ctrl+V";
 
     readonly ClipboardHistory _clips = new();
@@ -36,7 +36,7 @@ public sealed partial class NotchWindow
     readonly StackPanel _clipRows = new();
     readonly TextBlock _clipEmpty = new()
     {
-        Text = "Copy a text or a picture: the last 20 show up here. Passwords never do.",
+        Text = L10n.T("Copy a text or a picture: the last 20 show up here. Passwords never do."),
         FontSize = 13, Foreground = Faint, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(2, 4, 2, 8),
     };
     readonly TextBlock _clipHint = new() { FontSize = 11, Foreground = Dim, Margin = new Thickness(4, 4, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
@@ -45,8 +45,6 @@ public sealed partial class NotchWindow
     IClipboardPlatform _clipboardPlatform = null!;
     /// <summary>The entry we just put back ourselves: the change that follows is ours, not a new copy.</summary>
     string? _restoringKey;
-    /// <summary>The last text synced with another device of our account, to prevent bounce-back loops.</summary>
-    string? _lastSyncedClip;
     bool _clipCapturePending;
 
     void InitClipboard(IPlatformServices platform)
@@ -57,24 +55,6 @@ public sealed partial class NotchWindow
         _wipeTimer.Tick += (_, _) => WipePassword();
     }
 
-    async Task OnOwnClipboardReceivedAsync(WinNotch.Sharing.OwnDevice device, string text)
-    {
-        if (!_settings.Beam || !_settings.BeamText || text == _lastSyncedClip) return;
-        _lastSyncedClip = text;
-        string key = ClipboardHistory.TextKey(text);
-        _restoringKey = key;
-        if (await TrySetClipboardAsync(text))
-        {
-            if (_settings.ClipboardHistory)
-            {
-                if (!_clips.Bump(key, DateTime.UtcNow))
-                    ForgetClips(_clips.Add(new ClipEntry { Key = key, Text = text, CopiedAt = DateTime.UtcNow }));
-                ShowClipRows();
-            }
-            ShowPeek(ClipboardGlyph, $"Clipboard from {device.Name}", "Ready to paste", null, seconds: 3);
-        }
-    }
-
     void StartClipboard()
     {
         FollowClipboard();
@@ -83,12 +63,12 @@ public sealed partial class NotchWindow
     Control BuildClipboardPage()
     {
         var header = new Grid { Margin = new Thickness(2, 0, 0, 6) };
-        header.Children.Add(new TextBlock { Text = "Clipboard", FontSize = 11, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center });
+        header.Children.Add(new TextBlock { Text = L10n.T("Clipboard"), FontSize = 11, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center });
         _clipClearBtn = new NotchButton(new TextBlock { Text = "", FontFamily = IconFont, FontSize = 11, Foreground = Dim })
         {
             Width = 24, Height = 24, HorizontalAlignment = HorizontalAlignment.Right,
         };
-        ToolTip.SetTip(_clipClearBtn, "Clear the list");
+        ToolTip.SetTip(_clipClearBtn, L10n.T("Clear the list"));
         _clipClearBtn.Click += ClearClips;
         header.Children.Add(_clipClearBtn);
         _clipboardPage.Children.Add(header);
@@ -108,7 +88,7 @@ public sealed partial class NotchWindow
         if (_settings.ClearPasswords)
             DispatcherTimer.RunOnce(() => _ = CheckPasswordAsync(sequence), TimeSpan.FromMilliseconds(120));
         if (_settings.Beam) DispatcherTimer.RunOnce(() => _ = OnClipboardForBeamAsync(), TimeSpan.FromMilliseconds(150));
-        DispatcherTimer.RunOnce(() => _ = CheckClipboardForTotpAsync(), TimeSpan.FromMilliseconds(180));
+        if (_settings.Totp) DispatcherTimer.RunOnce(() => _ = CheckClipboardForTotpAsync(), TimeSpan.FromMilliseconds(180));
         if (!_settings.ClipboardHistory || _clipCapturePending) return;
         _clipCapturePending = true;
         // Let the app that copied finish with the clipboard first.
@@ -137,13 +117,6 @@ public sealed partial class NotchWindow
                 if (!_clips.Bump(key, DateTime.UtcNow))
                     ForgetClips(_clips.Add(new ClipEntry { Key = key, Text = text, CopiedAt = DateTime.UtcNow }));
                 ShowClipRows();
-                if (_settings.Beam && _settings.BeamText && text != _lastSyncedClip
-                    && System.Text.Encoding.UTF8.GetByteCount(text) <= WinNotch.Sharing.ChatText.MaxBytes
-                    && (_myPhone != null || _friends.OwnDevicesNow.Count > 0))
-                {
-                    _lastSyncedClip = text;
-                    _friends.SendClipboardToOwnDevices(text);
-                }
                 return;
             }
             if (await clipboard.TryGetBitmapAsync() is { } image) await KeepImageAsync(image);
@@ -188,8 +161,9 @@ public sealed partial class NotchWindow
         {
             (entry, thumb) = await Task.Run(() =>
             {
-                string path = Path.Combine(ClipFolder, Guid.NewGuid().ToString("N") + ".png");
-                using (var file = PrivateStorage.CreateFile(path)) image.Save(file, new PngBitmapEncoderOptions());
+                string path;
+                using (var file = SecurityGuards.CreatePrivateTempFile(ClipFolder, ".png", out path))
+                    image.Save(file, new PngBitmapEncoderOptions());
                 double scale = Math.Min(1, 72.0 / Math.Max(width, height));
                 var small = image.CreateScaledBitmap(new PixelSize(Math.Max(1, (int)(width * scale)), Math.Max(1, (int)(height * scale))));
                 return (new ClipEntry { Key = key, ImagePath = path, Width = width, Height = height, CopiedAt = DateTime.UtcNow }, small);
@@ -222,9 +196,8 @@ public sealed partial class NotchWindow
                     await clipboard.SetTextAsync(entry.Text);
                     done = true;
                 }
-                else if (entry.ImagePath != null && File.Exists(entry.ImagePath) && SendLater.IsHolmsOwn(entry.ImagePath, ClipFolder))
+                else if (entry.ImagePath != null && File.Exists(entry.ImagePath))
                 {
-                    PrivateStorage.SecureFile(entry.ImagePath);
                     using var image = new Bitmap(entry.ImagePath);
                     _restoringKey = entry.Key;
                     await clipboard.SetBitmapAsync(image);
@@ -238,7 +211,7 @@ public sealed partial class NotchWindow
             Diag.Log("Clipboard restore: " + ex.GetType().Name);
             _restoringKey = null;
         }
-        _clipHint.Text = done ? $"Copied – paste it with {PasteKeys}" : "Clipboard busy, try again";
+        _clipHint.Text = done ? L10n.Format("Copied – paste it with {0}", PasteKeys) : "Clipboard busy, try again";
     }
 
     /// <summary>Deletes the picture files of entries that left the list.</summary>
@@ -254,12 +227,17 @@ public sealed partial class NotchWindow
 
     static void ForgetClipFiles()
     {
-        try { if (Directory.Exists(ClipFolder) && !PrivateStorage.IsLink(ClipFolder)) Directory.Delete(ClipFolder, recursive: true); }
+        try
+        {
+            string folder = ClipFolder;
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     void ClearClips()
     {
+        HoldOpenAfterUiRebuild();
         ForgetClips(_clips.Clear());
         foreach (var thumb in _clipThumbs.Values) thumb.Dispose();
         _clipThumbs.Clear();
@@ -291,7 +269,7 @@ public sealed partial class NotchWindow
                     CornerRadius = new CornerRadius(4), ClipToBounds = true, Height = 28, MaxWidth = 64, HorizontalAlignment = HorizontalAlignment.Left,
                     Child = new Image { Source = thumb, Stretch = Stretch.Uniform, Height = 28 },
                 });
-                picture.Children.Add(new TextBlock { Text = $"Picture · {entry.Width} × {entry.Height}", FontSize = 12, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) });
+                picture.Children.Add(new TextBlock { Text = L10n.Format("Picture · {0} × {1}", entry.Width, entry.Height), FontSize = 12, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) });
                 content.Children.Add(picture);
             }
             else
@@ -302,7 +280,7 @@ public sealed partial class NotchWindow
 
             var pick = NotchButton.Row(content);
             content.HorizontalAlignment = HorizontalAlignment.Stretch;
-            ToolTip.SetTip(pick, "Copy again");
+            ToolTip.SetTip(pick, L10n.T("Copy again"));
             pick.Click += () => RestoreClip(entry);
             row.Children.Add(pick);
 
@@ -310,10 +288,11 @@ public sealed partial class NotchWindow
             {
                 Width = 24, Height = 24, Margin = new Thickness(6, 0, 0, 0),
             };
-            ToolTip.SetTip(remove, "Remove");
+            ToolTip.SetTip(remove, L10n.T("Remove"));
             string key = entry.Key;
             remove.Click += () =>
             {
+                HoldOpenAfterUiRebuild();
                 if (_clips.Remove(key) is { } gone) ForgetClips(new List<ClipEntry> { gone });
                 ShowClipRows();
             };

@@ -2,38 +2,42 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Holm.Platform;
 using Tmds.DBus.Protocol;
-using WinNotch;
 using WinNotch.Notify;
 
 namespace Holm.Platform.Linux;
 
 /// <summary>
 /// Notifications as they are sent to the desktop's notification server on the session bus (org.freedesktop.
-/// Notifications), read through a binary D-Bus monitor so embedded newlines cannot forge message frames; and the
-/// numbers apps put on their launcher icons (com.canonical.Unity.LauncherEntry). Nothing is changed or answered.
+/// Notifications), observed over binary D-Bus via <c>org.freedesktop.DBus.Monitoring.BecomeMonitor</c> (which works
+/// with both dbus-daemon and dbus-broker without text-stream parsing or consent prompts); and the numbers apps put on
+/// their launcher icons (com.canonical.Unity.LauncherEntry, used by Telegram, Signal and others). Nothing is changed
+/// or answered.
 /// </summary>
 public sealed class LinuxNotificationsPlatform : INotificationsPlatform
 {
-    const int Keep = 60;
-    const int KeepLogos = 128;
-    const long MaxLogoBytes = 1024 * 1024;
-    const long MaxDesktopBytes = 64 * 1024;
+    const int Keep = 60; // notifications remembered (the newest)
+    const int MaxLogoBytes = 1024 * 1024;
+    const int MaxDesktopFileBytes = 64 * 1024;
+    const int MaxLogos = 128;
     const int MaxText = 4096;
 
+    static readonly Regex Value = new(@"^(\s+)(string|int16|uint16|int32|uint32|int64|uint64|double|byte|boolean|variant|array \[|dict entry\(|object path|signature|struct \{|\]|\)|\}|file descriptor|unix fd)",
+                                      RegexOptions.Compiled);
     static readonly Regex Markup = new(@"<[^>]{1,200}>", RegexOptions.Compiled);
 
     readonly object _gate = new();
     readonly List<SystemNotification> _toasts = new();
     readonly Dictionary<string, string> _badges = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, byte[]> _logos = new(StringComparer.OrdinalIgnoreCase);
-    IDisposable? _notificationWatch;
+    DBusConnection? _monitor;
     IDisposable? _badgeWatch;
     uint _nextId = 1;
-    bool _running;
+    volatile bool _running;
 
     public event Action? Changed;
 
@@ -47,17 +51,56 @@ public sealed class LinuxNotificationsPlatform : INotificationsPlatform
     {
         if (_running) return;
         _running = true;
-        _notificationWatch = await WatchNotificationsAsync().ConfigureAwait(false);
-        Access = _notificationWatch != null ? NotificationAccess.Allowed : NotificationAccess.Unavailable;
-        _badgeWatch = await WatchBadgesAsync().ConfigureAwait(false);
+        if (DBusAddress.Session is not { Length: > 0 } address)
+        {
+            Access = NotificationAccess.Unavailable;
+            WinNotch.Diag.Log("Notifications: session bus address unavailable");
+        }
+        else
+        {
+            var monitor = new DBusConnection(address);
+            try
+            {
+                await monitor.ConnectAsync().ConfigureAwait(false);
+                await monitor.BecomeMonitorAsync(OnMonitorMessage, new[]
+                {
+                    new MatchRule
+                    {
+                        Type = MessageType.MethodCall,
+                        Interface = "org.freedesktop.Notifications",
+                        Member = "Notify",
+                    },
+                }).ConfigureAwait(false);
+                if (!_running)
+                {
+                    monitor.Dispose();
+                    return;
+                }
+                _monitor = monitor;
+                Access = NotificationAccess.Allowed;
+            }
+            catch (Exception ex)
+            {
+                monitor.Dispose();
+                Access = NotificationAccess.Unavailable;
+                WinNotch.Diag.Log("Notifications: D-Bus monitoring unavailable: " + ex.Message);
+            }
+        }
+        var watch = await WatchBadgesAsync().ConfigureAwait(false);
+        if (!_running)
+        {
+            watch?.Dispose();
+            return;
+        }
+        _badgeWatch = watch;
         Changed?.Invoke();
     }
 
     public void Stop()
     {
         _running = false;
-        _notificationWatch?.Dispose();
-        _notificationWatch = null;
+        _monitor?.Dispose();
+        _monitor = null;
         _badgeWatch?.Dispose();
         _badgeWatch = null;
         lock (_gate) { _toasts.Clear(); _badges.Clear(); _logos.Clear(); }
@@ -77,80 +120,124 @@ public sealed class LinuxNotificationsPlatform : INotificationsPlatform
 
     // ───────────── notifications ─────────────
 
-    async Task<IDisposable?> WatchNotificationsAsync()
+    void OnMonitorMessage(Exception? ex, DisposableMessage disposable)
     {
+        if (ex != null) return;
+        using (disposable)
+        {
+            if (!_running) return;
+            Message message = disposable.Message;
+            if (message.MessageType != MessageType.MethodCall
+                || !string.Equals(message.InterfaceAsString, "org.freedesktop.Notifications", StringComparison.Ordinal)
+                || !string.Equals(message.MemberAsString, "Notify", StringComparison.Ordinal))
+                return;
+            if (ReadNotify(message) is { } n) Take(n);
+        }
+    }
+
+    /// <summary>Reads a binary D-Bus <c>org.freedesktop.Notifications.Notify</c> (<c>susssasa{sv}i</c>) message.</summary>
+    internal static (string App, string Icon, string Summary, string Body, string? DesktopEntry)? ReadNotify(Message message)
+    {
+        if (message.SignatureAsString != "susssasa{sv}i") return null;
         try
         {
-            var rule = new MatchRule { Type = MessageType.MethodCall, Interface = "org.freedesktop.Notifications", Member = "Notify" };
-            return await Bus.Session.MonitorAsync((error, message) =>
+            var reader = message.GetBodyReader();
+            string app = ClampText(reader.ReadString(), 256);
+            _ = reader.ReadUInt32(); // replaces_id
+            string icon = ClampText(reader.ReadString(), MaxText);
+            string summary = ClampText(reader.ReadString(), MaxText);
+            string body = ClampText(reader.ReadString(), MaxText);
+            ArrayEnd actionsEnd = reader.ReadArrayStart(DBusType.String);
+            while (reader.HasNext(actionsEnd))
+                _ = reader.ReadString();
+            string? desktopEntry = null;
+            ArrayEnd hintsEnd = reader.ReadDictionaryStart();
+            while (reader.HasNext(hintsEnd))
             {
-                using (message)
-                {
-                    if (!_running || error != null) return;
-                    try { Take(message.Message); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.DecoderFallbackException) { }
-                }
-            }, new[] { rule }).ConfigureAwait(false);
+                string key = reader.ReadString();
+                var value = reader.ReadVariantValue();
+                if (key == "desktop-entry" && value.Type == VariantValueType.String)
+                    desktopEntry = ClampText(value.GetString(), 256);
+            }
+            _ = reader.ReadInt32(); // expire_timeout
+            return (app, icon, summary, body, desktopEntry);
         }
-        catch { return null; }
+        catch
+        {
+            return null;
+        }
     }
 
-    internal readonly record struct NotificationFields(string App, string Icon, string Summary, string Body, string? DesktopEntry);
+    static string ClampText(string? value, int maximum) => value == null ? "" : value.Length <= maximum ? value : value[..maximum];
 
-    /// <summary>Reads Notify's binary signature susssasa{sv}i; string boundaries come from D-Bus, never text lines.</summary>
-    internal static NotificationFields? ReadNotify(Message message)
+    /// <summary>Legacy text-parser helper kept for existing unit tests; production uses binary <see cref="ReadNotify"/>.</summary>
+    internal static bool IsLastArgument(IReadOnlyList<string> block)
     {
-        if (message.MessageType != MessageType.MethodCall || message.SignatureAsString != "susssasa{sv}i") return null;
-        var reader = message.GetBodyReader();
-        string app = Text(reader.ReadString(), 256);
-        reader.ReadUInt32(); // replaces id
-        string icon = Text(reader.ReadString(), MaxText);
-        string summary = Text(reader.ReadString(), MaxText);
-        string body = Text(reader.ReadString(), MaxText);
+        string last = block[^1];
+        if (!last.StartsWith("   int32 ", StringComparison.Ordinal)) return false;
+        int outer = 0;
+        foreach (string line in block)
+            if (line.Length > 3 && line.StartsWith("   ", StringComparison.Ordinal) && line[3] != ' ') outer++;
+        return outer >= 7;
+    }
 
-        ArrayEnd actions = reader.ReadArrayStart(DBusType.String);
-        int count = 0;
-        while (reader.HasNext(actions))
+    /// <summary>Legacy text-parser helper kept for existing unit tests; production uses binary <see cref="ReadNotify"/>.</summary>
+    internal static (string App, string Icon, string Summary, string Body, string? DesktopEntry)? ParseNotify(IReadOnlyList<string> lines)
+    {
+        var values = new List<(int Indent, string Text)>();
+        foreach (string line in lines)
         {
-            string action = reader.ReadString();
-            if (count++ < 64 && action.Length > MaxText) action = action[..MaxText];
+            var match = Value.Match(line);
+            if (match.Success) values.Add((match.Groups[1].Length, line.TrimStart()));
+            else if (values.Count > 0) values[^1] = (values[^1].Indent, values[^1].Text + "\n" + line); // a string over several lines
         }
-
+        if (values.Count == 0) return null;
+        int outer = values.Min(v => v.Indent);
+        var top = values.Where(v => v.Indent == outer).Select(v => v.Text).ToList();
+        if (top.Count < 5) return null;
         string? entry = null;
-        var hints = reader.ReadDictionaryStart();
-        while (reader.HasNext(hints))
-        {
-            string key = reader.ReadString();
-            var value = reader.ReadVariantValue();
-            if (key == "desktop-entry" && value.Type == VariantValueType.String)
-                entry = Text(value.GetString(), 256);
-        }
-        reader.ReadInt32(); // timeout
-        return new NotificationFields(app, icon, summary, body, entry);
+        for (int i = 0; i + 1 < values.Count; i++)
+            if (values[i].Indent > outer && Str(values[i].Text) == "desktop-entry")
+            {
+                string variant = values[i + 1].Text;
+                if (variant.StartsWith("variant", StringComparison.Ordinal)) entry = Str(variant["variant".Length..].TrimStart());
+                break;
+            }
+        return (Str(top[0]) ?? "", Str(top[2]) ?? "", Str(top[3]) ?? "", Str(top[4]) ?? "", entry);
     }
 
-    static string Text(string? value, int maximum) => value == null ? "" : value.Length <= maximum ? value : value[..maximum];
+    static string? Str(string text)
+        => text.StartsWith("string \"", StringComparison.Ordinal) && text.EndsWith('"') && text.Length >= 9 ? text[8..^1] : null;
 
-    void Take(Message message)
+    void Take((string App, string Icon, string Summary, string Body, string? DesktopEntry) n)
     {
-        if (ReadNotify(message) is not { } n) return;
-        string appId = SafeDesktopEntry(n.DesktopEntry) ? n.DesktopEntry! : SafeAppId(n.App);
+        string appId = IsSafeDesktopEntry(n.DesktopEntry) ? n.DesktopEntry! : SafeAppId(n.App);
         if (appId.Length == 0) return;
         // A browser names the site in the body (Chrome: the first line, as a link): put it last, where Windows has it.
         var lines = new List<string> { Plain(n.Summary) };
         lines.AddRange(Plain(n.Body).Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0));
         int site = lines.FindIndex(1, l => l.Length <= 60 && Messengers.All.Any(m => m.WebHosts.Any(h => l.Contains(h, StringComparison.OrdinalIgnoreCase))));
         if (site > 0 && site < lines.Count - 1) { string host = lines[site]; lines.RemoveAt(site); lines.Add(host); }
+
+        bool needLogo;
         lock (_gate)
         {
             // An app updating its notification sends the same again: one entry.
             _toasts.RemoveAll(t => t.AppId == appId && t.Lines.SequenceEqual(lines));
             _toasts.Add(new SystemNotification(_nextId++, appId, n.App, lines, DateTimeOffset.Now));
             if (_toasts.Count > Keep) _toasts.RemoveRange(0, _toasts.Count - Keep);
-            if (!_logos.ContainsKey(appId) && IconBytes(n.Icon, SafeDesktopEntry(n.DesktopEntry) ? n.DesktopEntry! : n.App) is { } logo)
+            needLogo = !_logos.ContainsKey(appId);
+        }
+
+        if (needLogo && IconBytes(n.Icon, IsSafeDesktopEntry(n.DesktopEntry) ? n.DesktopEntry! : n.App) is { } logoBytes)
+        {
+            lock (_gate)
             {
-                if (_logos.Count >= KeepLogos && _logos.Keys.FirstOrDefault() is { } old) _logos.Remove(old);
-                _logos[appId] = logo;
+                if (_running && !_logos.ContainsKey(appId))
+                {
+                    if (_logos.Count >= MaxLogos && _logos.Keys.FirstOrDefault() is { } old) _logos.Remove(old);
+                    _logos[appId] = logoBytes;
+                }
             }
         }
         Changed?.Invoke();
@@ -158,23 +245,35 @@ public sealed class LinuxNotificationsPlatform : INotificationsPlatform
 
     internal static string Plain(string text) => System.Net.WebUtility.HtmlDecode(Markup.Replace(text, ""));
 
-    internal static bool SafeDesktopEntry(string? entry)
-        => !string.IsNullOrWhiteSpace(entry) && entry.Length <= 256 && !entry.Contains("..", StringComparison.Ordinal)
-            && !entry.Contains('/') && !entry.Contains('\\') && !Path.IsPathRooted(entry)
-            && entry.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '@');
+    internal static bool IsSafeDesktopEntry(string? desktopEntry)
+        => !string.IsNullOrWhiteSpace(desktopEntry) && desktopEntry.Length <= 128
+            && desktopEntry is not ("." or "..") && !desktopEntry.Contains("..", StringComparison.Ordinal)
+            && !desktopEntry.Contains('/') && !desktopEntry.Contains('\\') && !Path.IsPathRooted(desktopEntry)
+            && desktopEntry.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '@');
 
-    static string SafeAppId(string app)
+    internal static string SafeAppId(string app)
         => app.Length is > 0 and <= 256 && !app.Contains("..", StringComparison.Ordinal)
             && !app.Any(c => char.IsControl(c) || c is '/' or '\\') ? app : "";
 
-    /// <summary>The app's icon: the notification's own PNG, or the icon its desktop file names.</summary>
+    /// <summary>The app's icon bytes (bounded regular PNG), or null.</summary>
     internal static byte[]? IconBytes(string icon, string desktopEntry)
     {
         string? file = IconFile(icon, desktopEntry);
         return file == null ? null : ReadPng(file);
     }
 
-    static string? IconFile(string icon, string desktopEntry)
+    static byte[]? ReadPng(string path)
+    {
+        if (!path.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) return null;
+        byte[]? bytes = LinuxFileChecks.ReadBoundedFile(path, MaxLogoBytes);
+        return bytes is { Length: >= 8 }
+            && bytes[0] == 0x89 && bytes[1] == (byte)'P' && bytes[2] == (byte)'N' && bytes[3] == (byte)'G'
+            && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+            ? bytes : null;
+    }
+
+    /// <summary>The app's icon: the notification's own PNG, or the icon its desktop file names.</summary>
+    internal static string? IconFile(string icon, string desktopEntry)
     {
         if (icon.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
         {
@@ -182,53 +281,26 @@ public sealed class LinuxNotificationsPlatform : INotificationsPlatform
                 || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment)) return null;
             icon = uri.LocalPath;
         }
-        if (Path.IsPathRooted(icon) && icon.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) return icon;
-        if (LinuxAppVolumePlatform.FindIcon(icon) is { } named) return named;
-        if (!SafeDesktopEntry(desktopEntry)) return null;
+        if (Path.IsPathRooted(icon) && icon.EndsWith(".png", StringComparison.OrdinalIgnoreCase)
+            && LinuxFileChecks.IsRegularFile(icon, MaxLogoBytes))
+            return icon;
+        if (LinuxAppVolumePlatform.FindIcon(icon) is { } named && LinuxFileChecks.IsRegularFile(named, MaxLogoBytes))
+            return named;
+        if (!IsSafeDesktopEntry(desktopEntry)) return null;
         foreach (string folder in new[] { "/usr/share/applications", "/var/lib/flatpak/exports/share/applications",
                      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local/share/applications") })
         {
             string file = Path.Combine(folder, desktopEntry + ".desktop");
-            if (!RegularFile(file, MaxDesktopBytes)) continue;
+            if (!LinuxFileChecks.IsRegularFile(file, MaxDesktopFileBytes)) continue;
             try
             {
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
-                using var reader = new StreamReader(stream);
-                string? line;
-                while ((line = reader.ReadLine()) != null)
-                {
-                    if (!line.StartsWith("Icon=", StringComparison.Ordinal)) continue;
-                    string name = line[5..].Trim();
-                    if (LinuxAppVolumePlatform.FindIcon(name) is { } found) return found;
-                    break;
-                }
+                string? name = File.ReadLines(file).FirstOrDefault(l => l.StartsWith("Icon=", StringComparison.Ordinal))?[5..].Trim();
+                if (name != null && LinuxAppVolumePlatform.FindIcon(name) is { } found && LinuxFileChecks.IsRegularFile(found, MaxLogoBytes))
+                    return found;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException) { }
         }
         return null;
-    }
-
-    static byte[]? ReadPng(string path)
-    {
-        try
-        {
-            if (!path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || !RegularFile(path, MaxLogoBytes)) return null;
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            byte[] bytes = BoundedIo.ReadAllBytes(stream, MaxLogoBytes);
-            return bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
-                && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A ? bytes : null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
-    }
-
-    static bool RegularFile(string path, long maximum)
-    {
-        try
-        {
-            var file = new FileInfo(path);
-            return file.Exists && file.Length <= maximum && (file.Attributes & FileAttributes.ReparsePoint) == 0;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
     }
 
     // ───────────── launcher badges ─────────────

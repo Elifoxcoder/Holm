@@ -146,8 +146,7 @@ public sealed partial class NotchWindow
         _island.PointerExited += (_, _) =>
         {
             _prismRim?.ClearLight();
-            if (_positionHeld || Environment.TickCount64 < _suppressPointerExitUntil) return;
-            if (_settings.HideNotch) return; // hidden notch: the mouse doesn't close it either, the shortcut does
+            if (_positionHeld || _settings.HideNotch || Environment.TickCount64 < _suppressPointerExitUntil) return; // hidden notch: the mouse doesn't close it either
             _expandDelay.Stop();
             SetHoverBoost(false);
             if (_hovered && !PinnedClockOpen) _collapseDelay.Start();
@@ -182,7 +181,7 @@ public sealed partial class NotchWindow
 
     /// <summary>
     /// Removing a hovered button from the visual tree causes Avalonia to fire a synthetic PointerExited on the notch.
-    /// Hold the notch open across that rebuild so clicking "Close" on a notification never collapses the notch.
+    /// Hold the notch open across that rebuild so clicking "Close" or "Remove" on a row never collapses the notch.
     /// </summary>
     void HoldOpenAfterUiRebuild(int ms = 250)
     {
@@ -217,9 +216,9 @@ public sealed partial class NotchWindow
         {
             SetClockView(false, animate: false);
             ShowTool(Tool.None); // the next time it opens on home
+            // "Hide the notch": clear leftover pop-outs and start fading before the closing motion is laid out.
+            HideAgainAfterCollapse();
         }
-        // "Hide the notch": clear leftover pop-outs and start fading before the closing motion is laid out.
-        if (!expand) HideAgainAfterCollapse();
         ApplyState(animate: true);
         ShowPrivacy();
         // Access may have been granted in the system's settings since we last asked.
@@ -350,7 +349,7 @@ public sealed partial class NotchWindow
 
     // ───────────── sizes ─────────────
 
-    static readonly (string Name, double Scale)[] Sizes = { ("Small", 0.85), ("Normal", 1), ("Large", 1.15), ("Extra large", 1.3) };
+    static readonly (string Name, double Scale)[] Sizes = { ("Small", 0.85), ("Normal", 1), ("Large", 1.15), (L10n.T("Extra large"), 1.3) };
     static readonly (string Name, double Width)[] ExpandedWidths =
     {
         ("Compact (460 px)", 460),
@@ -372,7 +371,7 @@ public sealed partial class NotchWindow
         double selected = CurrentExpandedWidth;
         foreach (var (name, width) in ExpandedWidths)
         {
-            var item = new MenuItem { Header = name, ToggleType = MenuItemToggleType.Radio, IsChecked = Math.Abs(selected - width) < 5 };
+            var item = new MenuItem { Header = L10n.T(name), ToggleType = MenuItemToggleType.Radio, IsChecked = Math.Abs(selected - width) < 5 };
             item.Click += (_, _) =>
             {
                 _settings.ExpandedWidth = width;

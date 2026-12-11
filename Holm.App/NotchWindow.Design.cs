@@ -50,23 +50,12 @@ public sealed partial class NotchWindow
     HubView DesignPage()
     {
         var content = new StackPanel { Spacing = 8 };
-        var restart = new Border
-        {
-            IsVisible = false, Background = HubTheme.Card, CornerRadius = new CornerRadius(HubTheme.Round(12)), Padding = new Thickness(16, 12),
-            Margin = new Thickness(0, 0, 0, 10),
-        };
-        var restartRow = new DockPanel();
-        var restartButton = HubTheme.Action("Restart now", primary: true);
-        restartButton.Click += (_, _) => RestartHolm();
-        DockPanel.SetDock(restartButton, Dock.Right);
-        restartRow.Children.Add(restartButton);
-        restartRow.Children.Add(new TextBlock { Text = "HolyNotch shows the new look after a restart.", VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
-        restart.Child = restartRow;
+        var restart = RestartBanner();
         content.Children.Add(restart);
         void Changed() { _settings.Save(); restart.IsVisible = true; }
 
         // ── designs ──
-        content.Children.Add(HubTheme.Caption("Design"));
+        content.Children.Add(HubTheme.Caption(L10n.T("Design")));
         var tiles = new WrapPanel { Orientation = Orientation.Horizontal };
         content.Children.Add(tiles);
         string chosen = Look.Current.Id;
@@ -90,7 +79,7 @@ public sealed partial class NotchWindow
 
         // ── accent ──
         content.Children.Add(new Border { Height = 10 });
-        content.Children.Add(HubTheme.Caption("Accent colour"));
+        content.Children.Add(HubTheme.Caption(L10n.T("Accent colour")));
         var dots = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         var hex = HubTheme.Field("#RRGGBB");
         hex.Width = 110;
@@ -105,7 +94,7 @@ public sealed partial class NotchWindow
         void FillDots()
         {
             dots.Children.Clear();
-            var own = HubTheme.Action("The design's own");
+            var own = HubTheme.Action(L10n.T("The design's own"));
             own.Margin = new Thickness(0, 0, 12, 0);
             own.Click += (_, _) => SetAccent("");
             dots.Children.Add(own);
@@ -136,13 +125,13 @@ public sealed partial class NotchWindow
             if (text.Length == 0 || text.Length == 7 && Designs.TryColor(text, out _)) SetAccent(text.ToUpperInvariant());
             else hex.Text = _settings.AccentColor; // not a colour: keep what was there
         }
-        var pipette = HubTheme.Action("Pick from screen");
+        var pipette = HubTheme.Action(L10n.T("Pick from screen"));
         pipette.Click += async (_, _) =>
         {
             var (picked, _) = await PickFromScreenAsync();
             if (picked != null && Designs.TryColor(picked, out uint c)) SetAccent("#" + (c & 0xFFFFFF).ToString("X6"));
         };
-        accentRow.Children.Add(new TextBlock { Text = "Your own:", Foreground = HubTheme.Dim, VerticalAlignment = VerticalAlignment.Center });
+        accentRow.Children.Add(new TextBlock { Text = L10n.T("Your own:"), Foreground = HubTheme.Dim, VerticalAlignment = VerticalAlignment.Center });
         accentRow.Children.Add(hex);
         accentRow.Children.Add(pipette);
         content.Children.Add(dots);
@@ -150,33 +139,33 @@ public sealed partial class NotchWindow
 
         // ── your own designs ──
         content.Children.Add(new Border { Height = 10 });
-        content.Children.Add(HubTheme.Caption("Your own designs"));
+        content.Children.Add(HubTheme.Caption(L10n.T("Your own designs")));
         content.Children.Add(new TextBlock
         {
-            Text = "A design is a small JSON file. Copy the prompt, add what you'd like, and let an AI write it; then import the file.",
+            Text = L10n.T("Copy the AI prompt, describe your design, then import the JSON."),
             Foreground = HubTheme.Dim, TextWrapping = TextWrapping.Wrap,
         });
         var status = new TextBlock { Foreground = HubTheme.Dim, TextWrapping = TextWrapping.Wrap, IsVisible = false };
         var importRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
-        var copyPrompt = HubTheme.Action("Copy AI prompt");
+        var copyPrompt = HubTheme.Action(L10n.T("Copy AI prompt"));
         copyPrompt.Click += async (_, _) =>
         {
             bool copied = await TrySetClipboardAsync(DesignPrompt);
-            (status.Text, status.IsVisible) = (copied ? "Copied. Paste it into your AI and describe the look you want." : "The clipboard is busy; try again.", true);
+            (status.Text, status.IsVisible) = (copied ? L10n.T("Copied. Paste it into your AI and describe the look you want.") : L10n.T("The clipboard is busy; try again."), true);
         };
-        var import = HubTheme.Action("Import a design…", primary: true);
+        var import = HubTheme.Action(L10n.T("Import a design…"), primary: true);
         import.Click += async (_, _) =>
         {
             if (TopLevel.GetTopLevel(import)?.StorageProvider is not { } storage) return;
             var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "Import a HolyNotch design", AllowMultiple = false,
-                FileTypeFilter = new[] { new FilePickerFileType("HolyNotch design") { Patterns = new[] { "*.json" } } },
+                Title = L10n.T("Import a HolyNotch design"), AllowMultiple = false,
+                FileTypeFilter = new[] { new FilePickerFileType(L10n.T("HolyNotch design")) { Patterns = new[] { "*.json" } } },
             });
             if (files.Count == 0 || files[0].TryGetLocalPath() is not { } path) return;
             var (design, error) = Designs.Import(path);
-            if (design == null) { (status.Text, status.IsVisible) = (error ?? "That file isn't a design.", true); return; }
-            (status.Text, status.IsVisible) = ($"“{design.Name}” is imported and chosen.", true);
+            if (design == null) { (status.Text, status.IsVisible) = (error ?? L10n.T("That file isn't a design."), true); return; }
+            (status.Text, status.IsVisible) = (L10n.Format("“{0}” is imported and chosen.", design.Name), true);
             chosen = design.Id;
             _settings.Design = design.Id;
             Changed();
@@ -188,6 +177,22 @@ public sealed partial class NotchWindow
         content.Children.Add(status);
 
         return new DesignView { Child = HubTheme.Scroller(content) };
+    }
+
+    /// <summary>"Restart Holm to apply your changes", hidden until something changed that Holm reads at start.</summary>
+    Border RestartBanner()
+    {
+        var row = new DockPanel();
+        var button = HubTheme.Action(L10n.T("Restart now"), primary: true);
+        button.Click += (_, _) => RestartHolm();
+        DockPanel.SetDock(button, Dock.Right);
+        row.Children.Add(button);
+        row.Children.Add(new TextBlock { Text = L10n.T("Restart Holm to apply your changes."), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+        return new Border
+        {
+            IsVisible = false, Background = HubTheme.Card, CornerRadius = new CornerRadius(HubTheme.Round(12)), Padding = new Thickness(16, 12),
+            Margin = new Thickness(0, 0, 0, 10), Child = row,
+        };
     }
 
     /// <summary>A design as a small card in its own colours: a bit of its window with its notch on top.</summary>
@@ -222,7 +227,7 @@ public sealed partial class NotchWindow
             BorderBrush = chosen ? Look.Accent : Look.Brush(design.WindowEdgeColor), BorderThickness = new Thickness(chosen ? 2.5 : 1),
             Cursor = new Cursor(StandardCursorType.Hand), Child = face,
         };
-        ToolTip.SetTip(tile, design.Description);
+        ToolTip.SetTip(tile, L10n.T(design.Description));
         return tile;
     }
 

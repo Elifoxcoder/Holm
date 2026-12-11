@@ -2,6 +2,7 @@
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Holm.Platform.Windows;
 
 namespace WinNotch.Tests;
@@ -45,10 +46,29 @@ public sealed class WindowsSecurityTests
     }
 
     [Fact]
+    public async Task Handy_verify_accepts_matching_unsigned_file_and_rejects_mismatch()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "holm-verify-test-" + Guid.NewGuid().ToString("N") + ".dll");
+        try
+        {
+            File.Copy(typeof(WindowsSecurityTests).Assembly.Location, path);
+            byte[] payload = await File.ReadAllBytesAsync(path);
+            string good = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+            string wrong = new string('0', 64);
+
+            await HandyBridge.VerifyInstallerAsync(path, good, CancellationToken.None);
+            await Assert.ThrowsAsync<InvalidDataException>(() => HandyBridge.VerifyInstallerAsync(path, wrong, CancellationToken.None));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void Explorer_is_resolved_from_the_windows_directory()
     {
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         Assert.Equal(Path.Combine(windows, "explorer.exe"), WindowsShellPlatform.ResolveExplorer(windows));
+        Assert.Throws<InvalidOperationException>(() => WindowsShellPlatform.ResolveExplorer(""));
+        Assert.Throws<InvalidOperationException>(() => WindowsShellPlatform.ResolveExplorer("   "));
     }
 
     [Fact]

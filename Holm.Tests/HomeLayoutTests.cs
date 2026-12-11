@@ -13,7 +13,7 @@ public class HomeLayoutTests
 
         Assert.True(layout.IsUsual);
         Assert.Equal(new[] { "tools", "main", "today", "live", "shelf", "status" }, layout.Sections);
-        Assert.Equal(new[] { "notes", "reminders", "calculator", "chats", "totp", "clipboard", "mixer", "ai", "color", "beam", "phone" }, layout.ToolOrder);
+        Assert.Equal(new[] { "notes", "reminders", "calculator", "search", "chats", "totp", "clipboard", "mixer", "ai", "color", "beam", "phone", "settings" }, layout.ToolOrder);
         Assert.Empty(layout.Hidden);
         Assert.Empty(layout.Swapped);
         Assert.Empty(layout.HiddenTools);
@@ -39,8 +39,8 @@ public class HomeLayoutTests
             .Move(HomeLayout.Status, 0)
             .Hide(HomeLayout.Today, true)
             .Swap(HomeLayout.Main, true)
-            .MoveTool(HomeLayout.ColorPicker, 0)
-            .HideTool(HomeLayout.ColorPicker, true);
+            .MoveTool(HomeLayout.Settings, 0)
+            .HideTool(HomeLayout.Settings, true);
         var settings = new AppSettings();
         layout.Write(settings);
 
@@ -50,10 +50,10 @@ public class HomeLayoutTests
         Assert.Equal(new[] { "status", "tools", "main", "today", "live", "shelf" }, again.Sections);
         Assert.True(again.IsHidden(HomeLayout.Today));
         Assert.True(again.IsSwapped(HomeLayout.Main));
-        Assert.Equal("color", again.ToolOrder[0]);
+        Assert.Equal("settings", again.ToolOrder[0]);
         Assert.Equal(HomeLayout.UsualTools.Count, again.ToolOrder.Count);
-        Assert.True(again.IsToolHidden(HomeLayout.ColorPicker));
-        Assert.Equal(again.ToolOrder, again.HideTool(HomeLayout.ColorPicker, false).ToolOrder);
+        Assert.True(again.IsToolHidden(HomeLayout.Settings));
+        Assert.Equal(again.ToolOrder, again.HideTool(HomeLayout.Settings, false).ToolOrder);
     }
 
     [Fact]
@@ -130,13 +130,53 @@ public class HomeLayoutTests
     [Fact]
     public void Moving_back_where_it_was_is_the_usual_layout_again()
     {
-        var layout = HomeLayout.Usual.Move(HomeLayout.Status, 0).Move(HomeLayout.Status, 5).MoveTool(HomeLayout.Ai, 0).MoveTool(HomeLayout.Ai, 7);
+        var layout = HomeLayout.Usual.Move(HomeLayout.Status, 0).Move(HomeLayout.Status, 5).MoveTool(HomeLayout.Ai, 0).MoveTool(HomeLayout.Ai, 8);
 
         Assert.True(layout.IsUsual);
         var settings = new AppSettings { HomeSections = new() { "status" } };
         layout.Write(settings);
         Assert.Empty(settings.HomeSections);
         Assert.Empty(settings.HomeTools);
+    }
+
+    [Fact]
+    public void Phone_tool_in_saved_settings_is_preserved_and_deduplicated()
+    {
+        var settings = Read("""{"HomeTools":["beam","phone","notes","phone"],"HomeHiddenTools":["phone","beam"]}""");
+
+        var layout = HomeLayout.Read(settings);
+
+        Assert.Contains("phone", layout.ToolOrder);
+        Assert.Contains("phone", layout.HiddenTools);
+        Assert.Equal(HomeLayout.UsualTools.Count, layout.ToolOrder.Count);
+        Assert.Equal(HomeLayout.UsualTools.Count, layout.ToolOrder.Distinct().Count());
+        // Settings wasn't saved: it joins after Phone, where it usually sits.
+        Assert.Equal(new[] { "beam", "phone", "settings", "notes" }, layout.ToolOrder.Take(4));
+        Assert.Equal(new[] { "beam", "phone" }, layout.HiddenTools);
+    }
+
+    [Fact]
+    public void Restored_color_picker_joins_a_layout_saved_without_it()
+    {
+        var settings = Read("""{"HomeTools":["settings","notes","reminders","calculator","search","chats","clipboard","mixer","ai","beam"]}""");
+
+        var layout = HomeLayout.Read(settings);
+
+        Assert.Equal("settings", layout.ToolOrder[0]);
+        Assert.Equal(new[] { "ai", "color", "beam", "phone" }, layout.ToolOrder.TakeLast(4));
+        Assert.False(layout.IsToolHidden(HomeLayout.ColorPicker));
+    }
+
+    [Fact]
+    public void Older_color_picker_position_and_visibility_are_kept()
+    {
+        var settings = Read("""{"HomeTools":["color","notes","reminders","calculator","search","chats","clipboard","mixer","ai","beam"],"HomeHiddenTools":["color"]}""");
+
+        var layout = HomeLayout.Read(settings);
+
+        Assert.Equal("color", layout.ToolOrder[0]);
+        Assert.Equal("settings", layout.ToolOrder[^1]);
+        Assert.True(layout.IsToolHidden(HomeLayout.ColorPicker));
     }
 
     [Fact]

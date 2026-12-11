@@ -1,7 +1,7 @@
 using WinNotch;
 using Xunit;
 
-namespace Holm.Tests;
+namespace WinNotch.Tests;
 
 public sealed class WeatherSuggestTests
 {
@@ -32,5 +32,6 @@ public sealed class WeatherSuggestTests
         Assert.Contains("count=1&", Weather.GeocodeUrl("Zurich"));
         Assert.Contains("count=5&", Weather.GeocodeUrl("Zurich", 5));
         Assert.Contains("count=10&", Weather.GeocodeUrl("Zurich", 99));
+        Assert.Contains("count=1&", Weather.GeocodeUrl("Zurich", 0));
     }
 }

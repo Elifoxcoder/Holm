@@ -22,7 +22,7 @@ public sealed partial class NotchWindow
 
     readonly Grid _todayCards = new() { Margin = new Thickness(0, 14, 0, 0), ColumnDefinitions = new ColumnDefinitions("*,8,*") };
     readonly TextBlock _todayReminderTitle = CardTitle(), _todayReminderWhen = CardMore(), _todayNoteTitle = CardTitle(), _todayNoteMore = CardMore();
-    readonly StackPanel _mediaClockHeader = new() { Width = 110, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 0, 0), IsVisible = false, Background = Brushes.Transparent, ZIndex = 1 };
+    readonly StackPanel _mediaClockHeader = new() { MaxWidth = 110, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 0, 0), IsVisible = false, Background = Brushes.Transparent, ZIndex = 1 };
     readonly TextBlock _mediaClock = new() { FontSize = 15, FontWeight = FontWeight.SemiBold };
     readonly TextBlock _mediaDate = new() { FontSize = 10, Foreground = Dim, TextTrimming = TextTrimming.CharacterEllipsis };
     NotchButton _todayReminder = null!, _todayNote = null!;
@@ -70,9 +70,9 @@ public sealed partial class NotchWindow
     void ShowToday()
     {
         var (reminder, when) = Today.ReminderCard(_reminders.Items.FirstOrDefault(), DateTime.UtcNow);
-        _todayReminderTitle.Text = reminder;
-        _todayReminderWhen.Text = when;
-        var (note, more) = Today.NoteCard(_settings.NoteText);
+        _todayReminderTitle.Text = _reminders.Items.Count == 0 ? L10n.T(reminder) : reminder;
+        _todayReminderWhen.Text = _reminders.Items.Count == 0 ? L10n.T(when) : when;
+        var (note, more) = Today.NoteCard(_settings.NoteText, L10n.T);
         _todayNoteTitle.Text = note;
         _todayNoteMore.Text = more;
         _todayReminder.IsVisible = _settings.Reminders;
@@ -89,7 +89,7 @@ public sealed partial class NotchWindow
     void UpdateMediaClock(DateTime now)
     {
         _mediaClock.Text = now.ToString("HH:mm");
-        _mediaDate.Text = now.ToString("ddd, MMM d", CultureInfo.GetCultureInfo("en-US"));
+        _mediaDate.Text = BigClock.FormatDate(now, compact: true);
     }
 
     /// <summary>Music started or stopped while open: the player and the clock cross-fade (unless animations are off).</summary>

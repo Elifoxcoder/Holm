@@ -82,19 +82,20 @@ public sealed class RelayInboxTests : IDisposable
     }
 
     [Fact]
-    public async Task A_new_invite_is_not_mirrored_to_ntfy_but_an_old_ntfy_only_code_still_opens()
+    public async Task An_invite_goes_to_the_relay_only_and_legacy_ntfy_lookup_is_opt_in()
     {
         using var lena = FriendIdentity.Create("Lena", null);
         string code = FriendInvite.New(), old = FriendInvite.New();
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         await FriendInbox.PublishInviteAsync(FriendInvite.Topic(code), FriendInvite.Seal(code, lena.FriendCode, now + 600), Net.Timeout());
         Assert.Single(_relay.Posts);
-        Assert.Empty(_ntfy.Posts); // no new third-party copy of the unstretched invite derivation
+        Assert.Empty(_ntfy.Posts); // HOLM-SEC-028: never mirror invite cards to third-party ntfy.sh
 
-        _ntfy.Keep(FriendInvite.Topic(old), FriendInvite.Seal(old, lena.FriendCode, now + 600)); // as Holm 1.17 leaves it
+        _ntfy.Keep(FriendInvite.Topic(old), FriendInvite.Seal(old, lena.FriendCode, now + 600)); // legacy card left on ntfy
         _relay.Status = 503;
-        var cards = await FriendInbox.FetchInviteAsync(FriendInvite.Topic(old), Net.Timeout());
-        Assert.NotNull(FriendInvite.Open(old, Assert.Single(cards), now));
+        await Assert.ThrowsAsync<IOException>(() => FriendInbox.FetchInviteAsync(FriendInvite.Topic(old), Net.Timeout()));
+        var legacyCards = await FriendInbox.FetchInviteAsync(FriendInvite.Topic(old), Net.Timeout(), allowLegacyNtfy: true);
+        Assert.NotNull(FriendInvite.Open(old, Assert.Single(legacyCards), now));
     }
 
     [Fact]
@@ -224,14 +225,14 @@ public sealed class RelayInboxTests : IDisposable
         var lena = new FriendsService(settings, Ui);
         var target = lena.EnsureMe().AsFriend();
         var note = new FriendNote(FriendNoteKind.Chat, noah.Name, Now(), Text: "only once", MessageId: Guid.NewGuid().ToString("N"));
-        string text = legacy ? FriendNotes.SealWithoutNoteId(noah, target, note) : FriendNotes.Seal(noah, target, note);
+        string text = legacy ? FriendNotes.SealWithoutNonce(noah, target, note) : FriendNotes.Seal(noah, target, note);
         int chats = 0;
         lena.ChatReceived += (_, _, _, _) => chats++;
         long arrived = Now();
         lena.Handle("relay-copy", arrived, text);
         lena.Handle("ntfy-copy", arrived, text);
         Assert.Equal(1, chats);
-        Assert.Contains(settings.FriendsSeen, id => id.StartsWith(legacy ? "hash:" : "note:", StringComparison.Ordinal));
+        Assert.Contains(settings.FriendsSeen, id => id.StartsWith(legacy ? "h:" : "n:", StringComparison.Ordinal));
         Assert.Equal(settings.FriendsSeen.Count, settings.FriendsSeenTimes.Count);
 
         var reloaded = JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(settings))!;
@@ -464,7 +465,7 @@ public sealed class RelayInboxTests : IDisposable
         var first = new FriendsService(settings, Ui);
         var target = first.EnsureMe().AsFriend();
         var note = new FriendNote(FriendNoteKind.Chat, noah.Name, Now(), Text: "recent replay", MessageId: Guid.NewGuid().ToString("N"),
-                                  NoteId: FriendNotes.NewNoteId());
+                                  Nonce: "recent-nonce-123456");
         string text = FriendNotes.Seal(noah, target, note);
         string replayId = FriendNotes.ReplayId(text, note);
         long now = Now();
@@ -553,6 +554,64 @@ public sealed class RelayInboxTests : IDisposable
         }
         finally { sender.Stop(); receiver.Stop(); restarted?.Stop(); }
     }
+
+    [Fact]
+    public void Adopting_an_identity_keeps_seen_replay_ids()
+    {
+        using var noah = FriendIdentity.Create("Noah", null);
+        var settings = new AppSettings { Beam = false, FriendsServer = _ntfy.Url };
+        settings.Friends.Add(noah.AsFriend());
+        var lena = new FriendsService(settings, Ui);
+        var target = lena.EnsureMe().AsFriend();
+        var exported = lena.ExportIdentity()!;
+        int chats = 0;
+        lena.ChatReceived += (_, _, _, _) => chats++;
+
+        string text = Chat(noah, target, "once before adopt");
+        lena.Handle("t1", 0, text);
+        Assert.Equal(1, chats);
+
+        lena.AdoptIdentity(exported);
+        lena.Handle("t2", 0, text);
+        Assert.Equal(1, chats);
+    }
+
+    [Fact]
+    public void Live_file_offers_tolerate_sender_clock_skew_and_45_second_patience_while_requests_stay_strict()
+    {
+        using var noah = FriendIdentity.Create("Noah", null);
+        using var stranger = FriendIdentity.Create("Stranger", null);
+        var settings = new AppSettings { Beam = false, FriendsServer = _ntfy.Url };
+        settings.Friends.Add(noah.AsFriend());
+        var lena = new FriendsService(settings, Ui);
+        var target = lena.EnsureMe().AsFriend();
+        int offers = 0, requests = 0;
+        lena.FilesOffered += (_, _) => offers++;
+        lena.FriendRequested += (_, _) => requests++;
+
+        long now = Now();
+        // Sender clock is 10 minutes behind, but note arrived at server just now (serverAge = 0): accepted.
+        string skewedOffer = FriendNotes.Seal(noah, target, new FriendNote(FriendNoteKind.Files, noah.Name, now - 600, Secret: ShareCode.NewSecret()));
+        lena.Handle("offer-skewed", 0, skewedOffer);
+        Assert.Equal(1, offers);
+
+        // Offer arriving 40s old is still accepted under 45s Patience.
+        string patientOffer = FriendNotes.Seal(noah, target, new FriendNote(FriendNoteKind.Files, noah.Name, now - 40, Secret: ShareCode.NewSecret()));
+        lena.Handle("offer-40s", 40, patientOffer);
+        Assert.Equal(2, offers);
+
+        // Stale offer (old by both clocks) is still dropped.
+        string staleOffer = FriendNotes.Seal(noah, target, new FriendNote(FriendNoteKind.Files, noah.Name, now - 120, Secret: ShareCode.NewSecret()));
+        lena.Handle("offer-stale", 120, staleOffer);
+        Assert.Equal(2, offers);
+
+        // FriendRequest with sender timestamp older than PendingFor (2 days) stays rejected even when serverAge = 0.
+        string oldReq = FriendNotes.Seal(stranger, target, new FriendNote(FriendNoteKind.FriendRequest, stranger.Name,
+            now - 2 * 24 * 60 * 60 - 10, Code: stranger.FriendCode, RequestId: Guid.NewGuid().ToString("N")));
+        lena.Handle("old-request", 0, oldReq);
+        Assert.Equal(0, requests);
+        Assert.Empty(lena.Incoming);
+    }
 }
 
 /// <summary>
@@ -605,7 +664,7 @@ public sealed class RelayWorkerTests : IDisposable
         {
             if (FriendNotes.Open(lena, text, out _) is { } n) got.Enqueue(n);
             return Task.CompletedTask;
-        }, t => last = t, () => connected = true, null, stop.Token);
+        }, t => last = t, () => connected = true, null, stop.Token, lena.RelayReadToken);
 
         for (int i = 0; i < 100 && got.IsEmpty; i++) await Task.Delay(100);
         Assert.True(connected);
@@ -634,7 +693,7 @@ public sealed class RelayWorkerTests : IDisposable
         {
             if (FriendNotes.Open(lena, text, out _) is { } n) got.Enqueue(n);
             return Task.CompletedTask;
-        }, _ => { }, () => Interlocked.Increment(ref connects), null, quiet.Token);
+        }, _ => { }, () => Interlocked.Increment(ref connects), null, quiet.Token, lena.RelayReadToken);
         await Task.Delay(TimeSpan.FromSeconds(75));
         await FriendInbox.PostAsync(toLena, Note(FriendNoteKind.Chat, "after a quiet minute"), Net.Timeout());
         for (int i = 0; i < 50 && got.IsEmpty; i++) await Task.Delay(100);

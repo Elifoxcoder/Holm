@@ -39,6 +39,7 @@ public class HotKeyComboTests
         Assert.Equal(0xFFC2, f5.X11Keysym);
         Assert.Equal(64u, f5.X11Modifiers);
         Assert.Equal(0x20u, HotKeyCombo.Parse("Ctrl+Space").WindowsVirtualKey);
+        Assert.Equal(0x20, HotKeyCombo.Parse("Ctrl+Space").X11Keysym);
     }
 
     [Fact]

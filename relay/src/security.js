@@ -1,16 +1,22 @@
 // Small, dependency-free guards shared by the Worker routes and the admin page.
 
 export const ADMIN_HEADERS = Object.freeze({
-  "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
   "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
 });
 
-/** Enforce the admin policy even on a 404 or an error produced outside stats.js. */
+const DEFAULT_ADMIN_CSP = "default-src 'none'; frame-ancestors 'none'";
+const HOLM_USER_AGENT = /^(Holm-Friends|HolyNotch)\/\d+(?:\.\d+)*$/;
+const HOLM_CLIENT_HEADER = /^(holm|holynotch)\/\d+(?:\.\d+)*$/;
+
+/** Enforce admin security headers even on a 404 or an error produced outside stats.js, preserving nonce CSPs. */
 export function withAdminHeaders(response) {
   const headers = new Headers(response.headers);
-  for (const [name, value] of Object.entries(ADMIN_HEADERS)) headers.set(name, value);
+  const font = headers.get("content-type") === "font/woff2"; // the console's typeface is public and may be cached
+  for (const [name, value] of Object.entries(ADMIN_HEADERS)) if (!(font && name === "cache-control")) headers.set(name, value);
+  if (!headers.has("content-security-policy")) headers.set("content-security-policy", DEFAULT_ADMIN_CSP);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
@@ -20,14 +26,33 @@ export const requestIp = (request) => {
   return ip && ip.length <= 64 ? ip : "local";
 };
 
-/** A fixed-length digest comparison: key length and matching prefixes never reach the compare loop. */
+/**
+ * Positive check that a topic request comes from a Holm or HolyNotch client:
+ * - Accepts `User-Agent: Holm-Friends/1` and `HolyNotch/<ver>` on POST, /json and /ws.
+ * - Rejects bare HttpClient/scanner requests without a client User-Agent.
+ * - Accepts `X-Holm-Client: holm/<ver>` or `holynotch/<ver>`; if present it must match, and
+ *   setting `env.REQUIRE_CLIENT_HEADER = "1"` makes it mandatory.
+ */
+export function isHolmClient(request, env = {}) {
+  const ua = request.headers.get("user-agent")?.trim() ?? "";
+  if (!HOLM_USER_AGENT.test(ua)) return false;
+  const client = request.headers.get("x-holm-client")?.trim() ?? "";
+  if (client) return HOLM_CLIENT_HEADER.test(client);
+  return env?.REQUIRE_CLIENT_HEADER !== "1";
+}
+
+/** Constant-time key comparison via fixed-length SHA-256 digests (no length leak). */
 export async function sameAdminKey(a, b) {
-  const encode = (value) => new TextEncoder().encode(value ?? "");
-  const [x, y] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encode(a)),
-    crypto.subtle.digest("SHA-256", encode(b)),
+  if (typeof a !== "string" || typeof b !== "string" || a.length === 0 || b.length === 0) return false;
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
   ]);
-  const left = new Uint8Array(x), right = new Uint8Array(y);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(ha, hb);
+  }
+  const left = new Uint8Array(ha), right = new Uint8Array(hb);
   let diff = 0;
   for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
   return diff === 0;
@@ -75,12 +100,12 @@ export function createLimiter(limit, seconds, maxKeys = 10_000, clock = () => Da
   };
 }
 
-/** Content-Length is only an early hint; the stream reader below enforces the real byte limit. */
+/** Content-Length is only an early hint; the stream reader enforces the real byte limit. */
 export function declaredTooLarge(request, limit) {
   const value = request.headers.get("content-length");
   if (value == null || value === "") return false;
-  if (!/^\d+$/.test(value)) return true;
-  const size = Number(value);
+  if (!/^\d+$/.test(value.trim())) return true;
+  const size = Number(value.trim());
   return !Number.isSafeInteger(size) || size > limit;
 }
 

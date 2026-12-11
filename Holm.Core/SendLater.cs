@@ -30,53 +30,58 @@ internal static class SendLater
 {
     public static readonly TimeSpan GiveUpAfter = TimeSpan.FromDays(7);
     public static readonly TimeSpan NoteEvery = TimeSpan.FromHours(6);
-    // Queued files must survive a restart, so they live in the private data folder rather than XDG runtime storage.
-    public static string Folder => PrivateStorage.DataFolder("Later");
+    /// <summary>
+    /// Where queued files wait: in Holm's private data folder, so they survive a restart (the runtime folder on Linux,
+    /// <c>$XDG_RUNTIME_DIR</c>, is emptied at log-out).
+    /// </summary>
+    public static string Folder
+    {
+        get
+        {
+            string folder = Path.Combine(Diag.Folder, "Later");
+            SecurityGuards.EnsurePrivateDirectory(Diag.Folder);
+            SecurityGuards.EnsurePrivateDirectory(folder);
+            return folder;
+        }
+    }
+
+    /// <summary>Where versions before this one kept them (a temp folder).</summary>
+    static string LegacyFolder => SecurityGuards.GetPrivateTempDirectory("Later");
+
+    /// <summary>A queue id is a GUID in "N" form; anything else never names a folder to delete or move into.</summary>
+    public static bool IsSafeId(string? id) => id != null && Guid.TryParseExact(id, "N", out _);
 
     /// <summary>
-    /// Moves queued files made by older versions out of the shared temp folder. Settings paths are updated in place;
-    /// missing or linked legacy files are not followed. Returns true when the queue needs to be saved again.
+    /// Moves queued files that older versions left in the temp folder into <see cref="Folder"/> and points the queue at
+    /// them (a link is not followed, a queue entry without a safe id is left alone). True when the queue changed and
+    /// should be saved.
     /// </summary>
-    internal static bool MigrateLegacyPaths(List<QueuedSend> queue, string? tempRoot = null)
+    public static bool MigrateLegacyPaths(List<QueuedSend> queue, string? legacyFolder = null)
     {
-        string root = tempRoot ?? Path.GetTempPath();
-        string[] legacy = { Path.Combine(root, "Holm", "Beam"), Path.Combine(root, "Holm", "Later") };
+        if (queue.Count == 0) return false;
         bool changed = false;
-        foreach (string folder in legacy)
+        string legacy = legacyFolder ?? LegacyFolder;
+        string target = Folder;
+        if (Path.GetFullPath(legacy).TrimEnd(Path.DirectorySeparatorChar).Equals(Path.GetFullPath(target).TrimEnd(Path.DirectorySeparatorChar), StringComparison.Ordinal))
+            return false;
+        foreach (QueuedSend send in queue)
         {
-            if (Path.GetFullPath(Folder).Equals(Path.GetFullPath(folder), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                continue;
-            try { PrivateStorage.SecureDataFolder(folder); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
-            foreach (QueuedSend send in queue)
+            if (!IsSafeId(send.Id)) continue;
+            for (int i = 0; i < send.Paths.Count; i++)
             {
-                if (!IsSafeId(send.Id)) continue;
-                var kept = new List<string>();
-                foreach (string path in send.Paths)
+                string path = send.Paths[i];
+                try
                 {
-                    string full;
-                    try { full = Path.GetFullPath(path); }
-                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { changed = true; continue; }
-                    if (!PrivateStorage.IsInside(folder, full)) { kept.Add(path); continue; }
-                    if (!File.Exists(full) || PrivateStorage.IsLink(full)) { changed = true; continue; }
-                    try
-                    {
-                        PrivateStorage.SecureFile(full);
-                        string own = Path.Combine(Folder, send.Id);
-                        PrivateStorage.EnsureFolder(own);
-                        string moved = FileTransfer.UniquePath(own, Path.GetFileName(full));
-                        File.Move(full, moved, overwrite: false);
-                        PrivateStorage.SecureFile(moved);
-                        kept.Add(moved);
-                        changed = true;
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { kept.Add(path); }
-                }
-                if (kept.Count != send.Paths.Count || !kept.SequenceEqual(send.Paths, OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
-                {
-                    send.Paths = kept;
+                    if (!IsHolmsOwn(path, legacy) || !File.Exists(path) || SecurityGuards.IsLink(path)) continue;
+                    string own = Path.Combine(target, send.Id);
+                    SecurityGuards.EnsurePrivateDirectory(own);
+                    string moved = FileTransfer.UniquePath(own, Path.GetFileName(path));
+                    File.Move(path, moved, overwrite: false);
+                    SecurityGuards.SetPrivatePermissions(moved);
+                    send.Paths[i] = moved;
                     changed = true;
                 }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
             }
         }
         return changed;
@@ -116,7 +121,9 @@ internal static class SendLater
         => send.Text ? "a text" : send.Paths.Count == 1 ? Path.GetFileName(send.Paths[0]) : $"{send.Paths.Count} files";
 
     /// <summary>Whether a path is one Holm made for sending (and so may move and delete).</summary>
-    public static bool IsHolmsOwn(string path, string tempFolder) => PrivateStorage.IsInside(tempFolder, path);
-
-    internal static bool IsSafeId(string id) => Guid.TryParseExact(id, "N", out _);
+    public static bool IsHolmsOwn(string path, string tempFolder)
+    {
+        string root = Path.GetFullPath(tempFolder).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return Path.GetFullPath(path).StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
 }

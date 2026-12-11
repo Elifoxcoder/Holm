@@ -27,7 +27,8 @@ sealed record SettingsSwitch(string Header, string Glyph, string? Help, Func<boo
 }
 
 /// <summary>A page of switches.</summary>
-sealed record SettingsGroup(string Key, string Title, string Glyph, Color Color, string Subtitle, IReadOnlyList<SettingsSwitch> Switches);
+sealed record SettingsGroup(string Key, string Title, string Glyph, Color Color, string Subtitle, IReadOnlyList<SettingsSwitch> Switches,
+                            Geometry? SidebarIcon = null);
 
 /// <summary>
 /// The Holm window's settings, as in the WPF app (WinNotch/SettingsWindow.cs): a sidebar with one page per group,
@@ -44,7 +45,7 @@ abstract class HubView : Border
 /// <summary>An entry in the Holm window's sidebar.</summary>
 /// <param name="Build">Makes the page, each time it's opened.</param>
 /// <param name="Badge">A count to show beside the entry (unread messages), or 0.</param>
-sealed record HubPage(string Key, string Glyph, string Title, string Subtitle, Func<HubView> Build, Func<int>? Badge = null);
+sealed record HubPage(string Key, string Glyph, string Title, string Subtitle, Func<HubView> Build, Func<int>? Badge = null, bool Top = false);
 
 sealed partial class SettingsWindow : Window
 {
@@ -55,7 +56,27 @@ sealed partial class SettingsWindow : Window
         OnAccent = HubTheme.OnAccent;
 
     readonly List<(SettingsSwitch Setting, ToggleSwitch Toggle)> _rows = new();
-    readonly Dictionary<string, (Border Item, TextBlock Glyph, Border Badge, TextBlock BadgeText)> _navItems = new();
+    readonly SantaHat _brandHat = new()
+    {
+        Width = 38, Height = 25, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+        Margin = new Thickness(-8, -15, 0, 0), RenderTransform = new ScaleTransform(-1, 1),
+        RenderTransformOrigin = RelativePoint.Center, IsHitTestVisible = false, IsVisible = false,
+    };
+
+    readonly Snowfall _winterEffects;
+    WinterScene _winterScene;
+
+    internal void SetWinterAppearance(WinterScene scene, bool showHat)
+    {
+        _brandHat.IsVisible = showHat;
+        _winterScene = scene;
+        RefreshWinterEffects();
+    }
+
+    void RefreshWinterEffects()
+        => _winterEffects.SetScene(IsVisible && WindowState != WindowState.Minimized ? _winterScene : default);
+
+    readonly Dictionary<string, (Border Item, Control Icon, Border Badge, TextBlock BadgeText)> _navItems = new();
     readonly IReadOnlyList<HubPage> _social, _extra, _tools;
     HubView? _shownView;
     Control _footer = null!;
@@ -70,11 +91,14 @@ sealed partial class SettingsWindow : Window
     string _typed = "";
     readonly Button _apply;
     readonly Border _surface, _dialog, _backButton;
+    Border? _lockOverlay;
+    string? _pendingPage;
     readonly Stack<string> _history = new();
     readonly Func<bool> _animations;
     bool _allowClose;
 
     public string Page { get; private set; } = "";
+    public bool IsLocked => _lockOverlay?.IsVisible == true;
 
     const string ProfileKey = "profile";
     readonly ProfileEditor? _profile;
@@ -88,19 +112,23 @@ sealed partial class SettingsWindow : Window
                           IReadOnlyList<HubPage>? extra = null, IReadOnlyList<HubPage>? tools = null, Func<HubView>? belowProfile = null,
                           Func<string, bool>? verifyPassword = null)
     {
+        // Navigate detaches a page when another opens; closing the window must too, or its timers and handlers live on.
+        Closed += (_, _) => { _shownView?.Detach(); _shownView = null; };
         _tools = tools ?? Array.Empty<HubPage>();
         _extra = extra ?? Array.Empty<HubPage>();
         _animations = animations;
         _profile = profile;
         _me = me;
         _social = social ?? Array.Empty<HubPage>();
-        Title = "HolyNotch";
+        Title = "Holm";
         WindowDecorations = WindowDecorations.None;
+        // Glass designs blur what's behind where the system can (Windows); elsewhere the panel is see-through.
         var design = Look.Current;
-        var opaquePanel = B(design.Panel | 0xFF000000);
-        var opaqueSidebar = B(design.Sidebar | 0xFF000000);
-        double corner = HubTheme.Round(16);
-        TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
+        TransparencyLevelHint = Look.Prism
+            ? new[] { WindowTransparencyLevel.Blur, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Transparent }
+            : design.Glass
+                ? new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent }
+                : new[] { WindowTransparencyLevel.Transparent };
         Background = Brushes.Transparent;
         CanResize = true;
         MinWidth = 720;
@@ -117,12 +145,15 @@ sealed partial class SettingsWindow : Window
         var nav = new StackPanel();
         var sidebar = new DockPanel { Margin = new Thickness(14, 16, 10, 16) };
         var brand = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(6, 4, 0, 18), Background = Brushes.Transparent };
-        brand.Children.Add(new Border
+        var brandIcon = new Grid();
+        brandIcon.Children.Add(new Border
         {
             Width = 30, Height = 30, CornerRadius = new CornerRadius(HubTheme.Round(8)), Background = Look.NotchFill(),
             BorderBrush = Edge, BorderThickness = new Thickness(1),
             Child = new Border { Width = 16, Height = 6, CornerRadius = new CornerRadius(3), Background = Look.Ink, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 6, 0, 0) },
         });
+        brandIcon.Children.Add(_brandHat);
+        brand.Children.Add(brandIcon);
         var brandText = new StackPanel { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         brandText.Children.Add(new TextBlock { Text = "HolyNotch", FontSize = 16, FontWeight = FontWeight.SemiBold });
         brandText.Children.Add(new TextBlock { Text = versionLabel, FontSize = 11, Foreground = Dim });
@@ -138,7 +169,7 @@ sealed partial class SettingsWindow : Window
                 Cursor = new Cursor(StandardCursorType.Hand), Child = me(),
             };
             _meCard = card;
-            ToolTip.SetTip(card, "Edit your profile");
+            ToolTip.SetTip(card, L10n.T("Edit your profile"));
             card.PointerReleased += (_, _) => Navigate(ProfileKey);
             DockPanel.SetDock(card, Dock.Top);
             sidebar.Children.Add(card);
@@ -147,7 +178,7 @@ sealed partial class SettingsWindow : Window
 
         if (_social.Count > 0)
         {
-            nav.Children.Add(Caption("Friends"));
+            nav.Children.Add(Caption(L10n.T("Friends")));
             foreach (var page in _social)
             {
                 _titles[page.Key] = (page.Title, page.Subtitle);
@@ -157,7 +188,7 @@ sealed partial class SettingsWindow : Window
         }
         if (_tools.Count > 0)
         {
-            nav.Children.Add(Caption("Tools"));
+            nav.Children.Add(Caption(L10n.T("Tools")));
             foreach (var page in _tools)
             {
                 _titles[page.Key] = (page.Title, page.Subtitle);
@@ -165,11 +196,11 @@ sealed partial class SettingsWindow : Window
             }
             nav.Children.Add(new Border { Height = 14 });
         }
-        nav.Children.Add(Caption("Settings"));
+        nav.Children.Add(Caption(L10n.T("Settings")));
         if (profile != null)
         {
-            _titles[ProfileKey] = ("Profile", "How your friends see you");
-            nav.Children.Add(NavItem(ProfileKey, "\uE77B", "Profile"));
+            _titles[ProfileKey] = (L10n.T("Profile"), L10n.T("How your friends see you"));
+            nav.Children.Add(NavItem(ProfileKey, "\uE77B", L10n.T("Profile")));
             profile.Changed += RefreshApplyState;
             profile.Submit += () => { if (HasChanges) ApplyChanges(); };
             _pages[ProfileKey] = profile;
@@ -183,31 +214,55 @@ sealed partial class SettingsWindow : Window
                 _pages[ProfileKey] = HubTheme.Scroller(stack);
             }
         }
-        foreach (var group in groups)
-        {
-            _titles[group.Key] = (group.Title, group.Subtitle);
-            nav.Children.Add(NavItem(group.Key, group.Glyph, group.Title));
-            _pages[group.Key] = GroupPage(group);
-        }
-        // Pages among the settings that aren't switches (Updates): built when opened, without Apply.
-        foreach (var page in _extra)
+        // Pages among the settings that aren't switches (Updates): built when opened, without Apply. Those marked Top
+        // (Language) come before the switches, where they're seen at once.
+        void AddExtra(HubPage page)
         {
             _titles[page.Key] = (page.Title, page.Subtitle);
             nav.Children.Add(NavItem(page.Key, page.Glyph, page.Title));
         }
-        var sideContent = new Grid();
-        if (Look.Aero) sideContent.Children.Add(new AeroScenery(sidebar: true));
-        DesignDetail.AddTo(sideContent, design);
-        if (DotTextBlock.Enabled) sideContent.Children.Add(new Avalonia.Controls.Shapes.Rectangle { Fill = DotMatrix.Grid(design.Ink, 0x14), IsHitTestVisible = false });
-        sideContent.Children.Add(sidebar);
+        foreach (var page in _extra.Where(p => p.Top)) AddExtra(page);
+        foreach (var group in groups)
+        {
+            _titles[group.Key] = (group.Title, group.Subtitle);
+            nav.Children.Add(NavItem(group.Key, group.Glyph, group.Title, group.SidebarIcon));
+            _pages[group.Key] = GroupPage(group);
+        }
+        foreach (var page in _extra.Where(p => !p.Top)) AddExtra(page);
+        const double prismSidebarInset = 12;
+        double corners = Look.Prism ? design.Corners + prismSidebarInset : design.Glass ? 0 : design.Corners;
+        Action? roundWindow = null;
+        if (Look.Prism)
+        {
+            // The native blur fills the window, so clip it as well as the painted surface.
+            void RoundWindow()
+            {
+                if (TryGetPlatformHandle() is { } handle)
+                {
+                    int radius = WindowState == WindowState.Maximized ? 0 : (int)Math.Round(corners * RenderScaling);
+                    platform.SetRoundedWindowRegion(handle.Handle, radius);
+                }
+            }
+            roundWindow = RoundWindow;
+            Opened += (_, _) => RoundWindow();
+            SizeChanged += (_, _) => RoundWindow();
+            // On Windows the DPI notification arrives before the native window is resized.
+            ScalingChanged += (_, _) => Dispatcher.UIThread.Post(RoundWindow);
+        }
+        var sideBackdrop = new Grid { IsHitTestVisible = false };
+        if (Look.Aero) sideBackdrop.Children.Add(new AeroScenery(sidebar: true));
+        DesignDetail.AddTo(sideBackdrop, design);
+        if (DotTextBlock.Enabled) sideBackdrop.Children.Add(new Avalonia.Controls.Shapes.Rectangle { Fill = DotMatrix.Grid(design.Ink, 0x14), IsHitTestVisible = false });
         var sideBorder = new Border
         {
-            Background = Look.Aero ? Sidebar : opaqueSidebar,
-            BorderBrush = Line,
-            BorderThickness = new Thickness(0, 0, 1, 0),
-            CornerRadius = new CornerRadius(corner, 0, 0, corner),
-            ClipToBounds = true, Child = sideContent,
+            Background = Look.Prism ? PrismGlass.FloatingSurface(design.Sidebar, design.Ink) : Sidebar,
+            CornerRadius = Look.Prism ? new CornerRadius(design.Corners) : new CornerRadius(corners, 0, 0, corners),
+            Margin = Look.Prism ? new Thickness(prismSidebarInset, prismSidebarInset, 0, prismSidebarInset) : default,
+            BoxShadow = Look.Prism ? new BoxShadows(new BoxShadow { OffsetY = 4, Blur = 15, Color = Color.FromArgb(0x55, 0, 0, 0) }) : default,
+            ClipToBounds = Look.Aero, Child = sideBackdrop,
         };
+        var sideContent = new Grid { Margin = sideBorder.Margin, ClipToBounds = Look.Aero, Children = { sidebar } };
+        if (Look.Prism) sideContent.Children.Add(new PrismGlass(design.Corners) { IsHitTestVisible = false });
 
         // ── content ──
         var content = new DockPanel { Margin = new Thickness(28, 18, 22, 20) };
@@ -224,7 +279,7 @@ sealed partial class SettingsWindow : Window
             Width = 30, Height = 30, CornerRadius = new CornerRadius(15), Background = Card, Cursor = new Cursor(StandardCursorType.Hand),
             VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 3, 12, 0), Child = Glyph("\uE72B", 12),
         };
-        ToolTip.SetTip(_backButton, "Back (Esc)");
+        ToolTip.SetTip(_backButton, L10n.T("Back (Esc)"));
         _backButton.PointerEntered += (_, _) => _backButton.Background = Edge;
         _backButton.PointerExited += (_, _) => _backButton.Background = Card;
         _backButton.PointerPressed += (_, e) => e.Handled = true;
@@ -243,7 +298,7 @@ sealed partial class SettingsWindow : Window
             Width = 30, Height = 30, CornerRadius = new CornerRadius(15), Background = Card, Cursor = new Cursor(StandardCursorType.Hand),
             Child = Glyph("\uE740", 11),
         };
-        ToolTip.SetTip(maximize, "Maximize / Restore");
+        ToolTip.SetTip(maximize, L10n.T("Maximize / Restore"));
         maximize.PointerEntered += (_, _) => maximize.Background = Edge;
         maximize.PointerExited += (_, _) => maximize.Background = Card;
         maximize.PointerPressed += (_, e) => e.Handled = true;
@@ -255,7 +310,7 @@ sealed partial class SettingsWindow : Window
             Width = 30, Height = 30, CornerRadius = new CornerRadius(15), Background = Card, Cursor = new Cursor(StandardCursorType.Hand),
             Child = Glyph("", 11),
         };
-        ToolTip.SetTip(close, "Close (Esc)");
+        ToolTip.SetTip(close, L10n.T("Close (Esc)"));
         close.PointerEntered += (_, _) => close.Background = Edge;
         close.PointerExited += (_, _) => close.Background = Card;
         close.PointerPressed += (_, e) => e.Handled = true; // not the start of a drag
@@ -267,12 +322,12 @@ sealed partial class SettingsWindow : Window
         content.Children.Add(header);
 
         var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
-        var reset = Action("Reset to defaults");
+        var reset = Action(L10n.T("Reset to defaults"));
         reset.Margin = new Thickness(0, 0, 10, 0);
-        _apply = Action("Apply", primary: true);
+        _apply = Action(L10n.T("Apply"), primary: true);
         _apply.Padding = new Thickness(20, 6, 20, 6);
-        reset.Click += (_, _) => ShowDialog("Reset settings?", "Restore the switches to their defaults? Click Apply afterwards to save them.",
-            ("Cancel", () => { }), ("Reset to defaults", ResetDefaults));
+        reset.Click += (_, _) => ShowDialog(L10n.T("Reset settings?"), L10n.T("Restore the switches to their defaults? Click Apply afterwards to save them."),
+            (L10n.T("Cancel"), () => { }), (L10n.T("Reset to defaults"), ResetDefaults));
         _apply.Click += (_, _) => ApplyChanges();
         footer.Children.Add(reset);
         footer.Children.Add(_apply);
@@ -283,28 +338,43 @@ sealed partial class SettingsWindow : Window
 
         var columns = new Grid { ColumnDefinitions = new ColumnDefinitions("232,*") };
         columns.Children.Add(sideBorder);
+        _winterEffects = new Snowfall { CornerRadius = corners, LightInset = 70 };
+        Closed += (_, _) => _winterEffects.SetScene(default);
+        Grid.SetColumnSpan(_winterEffects, 2);
+        columns.Children.Add(_winterEffects);
+        columns.Children.Add(sideContent);
         Grid.SetColumn(content, 1);
         columns.Children.Add(content);
 
+        Control surfaceContent = Look.Prism
+            ? new Grid { Children = { columns, new PrismGlass(corners) { IsHitTestVisible = false } } }
+            : columns;
+        var surfaceMargin = new Thickness(design.Glass ? 0 : 16);
+        var surfaceCorners = new CornerRadius(corners);
         _surface = new Border
         {
-            Background = Look.Aero ? Panel : opaquePanel, BorderBrush = Edge, BorderThickness = new Thickness(design.Edge != 0 ? design.EdgeWidth : 1),
-            CornerRadius = new CornerRadius(corner), ClipToBounds = true,
-            Child = columns,
+            Background = Panel, BorderBrush = Edge, BorderThickness = new Thickness(Look.Prism ? 0 : design.Edge != 0 ? design.EdgeWidth : 1),
+            CornerRadius = surfaceCorners, Margin = surfaceMargin, Child = surfaceContent,
+            // A hard shadow in the designs that have one (Brutalist, Pocket), else a soft one.
+            BoxShadow = Look.Prism ? default : new BoxShadows(design.Shadow != 0
+                ? new BoxShadow { OffsetX = 7, OffsetY = 7, Color = Color.FromUInt32(design.Shadow) }
+                : new BoxShadow { OffsetY = 4, Blur = 28, Color = Color.FromArgb(0x80, 0, 0, 0) }),
         };
         _dialog = new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(140, 0, 0, 0)),
-            CornerRadius = new CornerRadius(corner),
+            Background = new SolidColorBrush(Color.FromArgb(100, 0, 0, 0)), CornerRadius = surfaceCorners, Margin = surfaceMargin,
             IsVisible = false,
         };
+        var resizeLayer = new Grid { Margin = surfaceMargin };
+        AddResizeGrips(resizeLayer);
         var layers = new Grid();
         layers.Children.Add(_surface);
         layers.Children.Add(_dialog);
-        Border? lockOverlay = null;
+        TextBox? lockPasswordBox = null;
         if (verifyPassword != null)
         {
-            var pwBox = HubTheme.Field("Password");
+            _surface.IsVisible = false;
+            var pwBox = lockPasswordBox = HubTheme.Field(L10n.T("Password"));
             pwBox.PasswordChar = '•';
             pwBox.Width = 280;
             var pwError = new TextBlock { FontSize = 12, Foreground = HubTheme.Red, HorizontalAlignment = HorizontalAlignment.Center, IsVisible = false };
@@ -312,23 +382,31 @@ sealed partial class SettingsWindow : Window
             {
                 if (verifyPassword(pwBox.Text ?? ""))
                 {
-                    lockOverlay!.IsVisible = false;
+                    _lockOverlay!.IsVisible = false;
+                    _surface.IsVisible = true;
                     pwBox.Text = "";
                     pwError.IsVisible = false;
+                    if (_pendingPage is { } pending)
+                    {
+                        _pendingPage = null;
+                        Navigate(pending, recordHistory: false);
+                    }
+                    if (Page == SecretPage) _pageHost.Focus();
+                    (_shownView as ChatPage)?.Seen();
                 }
                 else
                 {
-                    pwError.Text = "Incorrect password.";
+                    pwError.Text = L10n.T("Incorrect password.");
                     pwError.IsVisible = true;
                     pwBox.SelectAll();
                     pwBox.Focus();
                 }
             }
             pwBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; TryUnlock(); } };
-            var unlockBtn = Action("Unlock", primary: true);
+            var unlockBtn = Action(L10n.T("Unlock"), primary: true);
             unlockBtn.Padding = new Thickness(24, 7, 24, 7);
             unlockBtn.Click += (_, _) => TryUnlock();
-            var cancelBtn = Action("Close");
+            var cancelBtn = Action(L10n.T("Close"));
             cancelBtn.Click += (_, _) => Close();
             var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, HorizontalAlignment = HorizontalAlignment.Center };
             btnRow.Children.Add(cancelBtn);
@@ -356,8 +434,8 @@ sealed partial class SettingsWindow : Window
                             HorizontalAlignment = HorizontalAlignment.Center,
                             Child = Glyph("\uE72E", 20, Look.Accent),
                         },
-                        new TextBlock { Text = "Settings locked", FontSize = 20, FontWeight = FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center },
-                        new TextBlock { Text = "Enter your password to open HolyNotch Settings.", FontSize = 13, Foreground = Dim, HorizontalAlignment = HorizontalAlignment.Center },
+                        new TextBlock { Text = L10n.T("Settings locked"), FontSize = 20, FontWeight = FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center },
+                        new TextBlock { Text = L10n.T("Enter your password to open HolyNotch Settings."), FontSize = 13, Foreground = Dim, HorizontalAlignment = HorizontalAlignment.Center },
                         pwBox,
                         pwError,
                         btnRow,
@@ -367,11 +445,12 @@ sealed partial class SettingsWindow : Window
 
             var lockClose = new Border
             {
-                Width = 30, Height = 30, CornerRadius = new CornerRadius(HubTheme.Round(8)), Background = Card,
+                Width = 30, Height = 30, CornerRadius = new CornerRadius(15), Background = Card,
                 HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, 18, 22, 0), Cursor = new Cursor(StandardCursorType.Hand),
                 Child = Glyph("\uE711", 11),
             };
+            ToolTip.SetTip(lockClose, L10n.T("Close (Esc)"));
             lockClose.PointerEntered += (_, _) => lockClose.Background = Edge;
             lockClose.PointerExited += (_, _) => lockClose.Background = Card;
             lockClose.PointerPressed += (_, e) => e.Handled = true;
@@ -382,33 +461,53 @@ sealed partial class SettingsWindow : Window
             lockGrid.Children.Add(lockClose);
             lockGrid.PointerPressed += (_, e) => { if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed && ReferenceEquals(e.Source, lockGrid)) BeginMoveDrag(e); };
 
-            lockOverlay = new Border
+            _lockOverlay = new Border
             {
-                Background = Look.Aero ? Panel : opaquePanel,
+                Background = Panel,
                 BorderBrush = Edge,
-                BorderThickness = new Thickness(design.Edge != 0 ? design.EdgeWidth : 1),
-                CornerRadius = new CornerRadius(corner),
+                BorderThickness = _surface.BorderThickness,
+                CornerRadius = surfaceCorners,
+                Margin = surfaceMargin,
+                BoxShadow = _surface.BoxShadow,
                 ClipToBounds = true,
                 Child = lockGrid,
             };
-            layers.Children.Add(lockOverlay);
+            layers.Children.Add(_lockOverlay);
             Opened += (_, _) => Dispatcher.UIThread.Post(() => pwBox.Focus(), DispatcherPriority.Background);
         }
-        AddResizeGrips(layers);
+        layers.Children.Add(resizeLayer);
         Content = layers;
+        PropertyChanged += (_, change) =>
+        {
+            if (change.Property == WindowStateProperty)
+            {
+                bool maxed = WindowState == WindowState.Maximized;
+                var m = maxed ? default : surfaceMargin;
+                var c = maxed ? default : surfaceCorners;
+                _surface.Margin = _dialog.Margin = resizeLayer.Margin = m;
+                _surface.CornerRadius = _dialog.CornerRadius = c;
+                if (_lockOverlay != null) { _lockOverlay.Margin = m; _lockOverlay.CornerRadius = c; }
+                resizeLayer.IsVisible = !maxed;
+                roundWindow?.Invoke();
+                RefreshWinterEffects();
+            }
+            else if (change.Property == IsVisibleProperty) RefreshWinterEffects();
+        };
 
         InitJellyMotion(platform);
-        Navigate(start != null && _titles.ContainsKey(start) ? start : _social.Count > 0 ? _social[0].Key : groups[0].Key, recordHistory: false);
+        string initialPage = start != null && _titles.ContainsKey(start) ? start : _social.Count > 0 ? _social[0].Key : groups[0].Key;
+        if (IsLocked) _pendingPage = initialPage;
+        else Navigate(initialPage, recordHistory: false);
         RefreshApplyState();
-        AddHandler(KeyDownEvent, RevealSecret, RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, (sender, e) => { if (!IsLocked) RevealSecret(sender, e); }, RoutingStrategies.Tunnel);
         AddHandler(PointerPressedEvent, (_, e) =>
         {
-            if (lockOverlay?.IsVisible == true) return;
+            if (IsLocked) return;
             if (e.GetCurrentPoint(this).Properties.IsXButton1Pressed) { e.Handled = true; GoBack(); }
         }, RoutingStrategies.Tunnel);
         KeyDown += (_, e) =>
         {
-            if (lockOverlay?.IsVisible == true)
+            if (IsLocked)
             {
                 if (e.Key == Key.Escape) { e.Handled = true; Close(); }
                 return;
@@ -425,6 +524,7 @@ sealed partial class SettingsWindow : Window
         };
         Activated += (_, _) =>
         {
+            if (IsLocked) { lockPasswordBox?.Focus(); return; }
             if (Page == SecretPage && FocusManager?.GetFocusedElement() == null) _pageHost.Focus();
             if (!HasChanges && !_dialog.IsVisible) Refresh();
             (_shownView as ChatPage)?.Seen();
@@ -432,13 +532,13 @@ sealed partial class SettingsWindow : Window
         Deactivated += (_, _) => _typed = "";
         Closing += (_, e) =>
         {
-            if (_allowClose || !HasChanges && !_dialog.IsVisible) return;
+            if (_allowClose || IsLocked || !HasChanges && !_dialog.IsVisible) return;
             e.Cancel = true;
             if (_dialog.IsVisible) return;
-            ShowDialog("Unapplied changes", "Your changes have not been applied. Apply them before closing, or discard them?",
-                ("Keep editing", () => { }),
+            ShowDialog(L10n.T("Unapplied changes"), L10n.T("Your changes have not been applied. Apply them before closing, or discard them?"),
+                (L10n.T("Keep editing"), () => { }),
                 ("Discard", () => { _allowClose = true; Close(); }),
-                ("Apply and close", () => { ApplyChanges(); if (!HasChanges) Close(); }));
+                (L10n.T("Apply and close"), () => { ApplyChanges(); if (!HasChanges) Close(); }));
         };
     }
 
@@ -474,6 +574,7 @@ sealed partial class SettingsWindow : Window
 
     public void GoBack()
     {
+        if (IsLocked) { Close(); return; }
         if (_history.Count > 0) Navigate(_history.Pop(), recordHistory: false);
         else Close();
     }
@@ -482,6 +583,7 @@ sealed partial class SettingsWindow : Window
     public void Navigate(string key, bool recordHistory = true)
     {
         if (!_titles.ContainsKey(key)) return;
+        if (IsLocked) { _pendingPage = key; return; }
         if (recordHistory && Page.Length > 0 && Page != key) _history.Push(Page);
         _typed = "";
         _shownView?.Detach();
@@ -492,14 +594,17 @@ sealed partial class SettingsWindow : Window
         _pageHost.Child = page;
         if (key == SecretPage && IsActive) _pageHost.Focus();
         (_pageTitle.Text, _pageSubtitle.Text) = (Look.Heading(_titles[key].Title), _titles[key].Subtitle);
+        _pageSubtitle.IsVisible = !Look.Instrument && !string.IsNullOrEmpty(_pageSubtitle.Text);
         _footer.IsVisible = settings;
         ToolTip.SetTip(_backButton, _history.Count > 0 && _titles.TryGetValue(_history.Peek(), out var prev)
-            ? $"Back to {prev.Title} (Alt+Left)" : "Back (Esc)");
+            ? L10n.Format("Back to {0} (Alt+Left)", prev.Title) : L10n.T("Back (Esc)"));
         foreach (var (k, item) in _navItems)
         {
             bool on = k == key;
             item.Item.Background = on ? Selected : Brushes.Transparent;
-            item.Glyph.Foreground = on ? Accent : Dim;
+            var ink = on ? Accent : Dim;
+            if (item.Icon is TextBlock glyph) glyph.Foreground = ink;
+            if (item.Icon is Avalonia.Controls.Shapes.Path path) path.Stroke = ink;
         }
         RefreshBadges();
         WobbleSettings(0, 0.60);
@@ -562,10 +667,15 @@ sealed partial class SettingsWindow : Window
         foreach (string state in new[] { "PointerOver", "Pressed", "Disabled" }) _apply.Resources["ButtonForeground" + state] = _apply.Foreground;
     }
 
-    Border NavItem(string key, string glyph, string title)
+    Border NavItem(string key, string glyph, string title, Geometry? vector = null)
     {
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("28,*,Auto") };
-        var icon = Glyph(glyph, 15, Dim);
+        Control icon = vector == null ? Glyph(glyph, 15, Dim) : new Avalonia.Controls.Shapes.Path
+        {
+            Data = vector, Width = 15, Height = 15, Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            Stroke = Dim, StrokeThickness = 1.15, StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round,
+        };
         grid.Children.Add(icon);
         var label = new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center, FontSize = 13.5 };
         Grid.SetColumn(label, 1);
@@ -618,11 +728,12 @@ sealed partial class SettingsWindow : Window
 
     Control Row(SettingsSwitch setting, Color color, bool first, bool last)
     {
-        var toggle = new ToggleSwitch { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(16, 0, 0, 0) };
+        var toggle = new ToggleSwitch { Focusable = true, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(16, 0, 0, 0) };
+        Avalonia.Automation.AutomationProperties.SetName(toggle, setting.Header);
         toggle.Set(setting.Get(), animate: false);
         _rows.Add((setting, toggle));
 
-        var row = new Grid { Background = Brushes.Transparent, Cursor = new Cursor(StandardCursorType.Hand), MinHeight = 56 };
+        var row = new Grid { Background = Brushes.Transparent, Cursor = new Cursor(StandardCursorType.Hand), MinHeight = setting.Help == null ? 40 : 56 };
         double round = HubTheme.Round(12);
         var hover = Look.Instrument ? new Border() : new Border { CornerRadius = new CornerRadius(first ? round : 0, first ? round : 0, last ? round : 0, last ? round : 0) };
         row.Children.Add(hover);
@@ -662,7 +773,14 @@ sealed partial class SettingsWindow : Window
 
         row.PointerEntered += (_, _) => hover.Background = Hover;
         row.PointerExited += (_, _) => hover.Background = null;
-        row.PointerReleased += (_, e) => { if (e.Handled) return; toggle.Set(!toggle.IsOn, _animations()); RefreshApplyState(); };
+        void Flip() { toggle.Set(!toggle.IsOn, _animations()); RefreshApplyState(); }
+        row.PointerReleased += (_, e) => { if (!e.Handled) Flip(); };
+        toggle.KeyDown += (_, e) =>
+        {
+            if (e.Key is not (Key.Space or Key.Enter)) return;
+            Flip();
+            e.Handled = true;
+        };
         return row;
     }
 

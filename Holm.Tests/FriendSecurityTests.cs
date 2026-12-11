@@ -1,17 +1,17 @@
+using System;
 using System.Formats.Asn1;
+using System.IO;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using WinNotch;
 using WinNotch.Sharing;
 
 namespace WinNotch.Tests;
 
-[CollectionDefinition("Friend security", DisableParallelization = true)]
-public class FriendSecurityCollection { }
-
-[Collection("Friend security")]
+[Collection("Inbox servers")]
 public sealed class FriendSecurityTests : IDisposable
 {
     readonly bool _wasInsecure = FriendIdentity.AllowInsecureServers;
@@ -31,7 +31,6 @@ public sealed class FriendSecurityTests : IDisposable
         FriendsService.ProtectKey = _wasProtect;
         FriendsService.UnprotectKey = _wasUnprotect;
     }
-
     static string Card(string key, string? server = "https://example.org")
         => "WNF1." + FriendIdentity.Base64Url(JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -75,10 +74,16 @@ public sealed class FriendSecurityTests : IDisposable
     [InlineData("https://[fc00::1]")]
     [InlineData("https://[fe80::1]")]
     [InlineData("https://foo.local")]
+    [InlineData("https://router.home")]
+    [InlineData("https://box.test")]
+    [InlineData("https://bad.invalid")]
+    [InlineData("https://foo.lan")]
+    [InlineData("https://foo.internal")]
     [InlineData("ftp://example.org")]
     public void Unsafe_friend_inbox_urls_are_rejected(string server)
     {
         using var me = FriendIdentity.Create("Me", null);
+        Assert.False(SecurityGuards.IsSafePublicHttpsUri(server, allowLoopbackWhenTesting: false));
         Assert.Null(FriendIdentity.ParseFriendCode(Card(me.PublicKey, server)));
         Assert.False(FriendIdentity.TryNormalizeServer(server, out _));
     }
@@ -101,6 +106,8 @@ public sealed class FriendSecurityTests : IDisposable
         var friend = new Friend { Topic = "wnf-test", Server = "http://127.0.0.1:8080" };
         await Assert.ThrowsAsync<IOException>(() => FriendInbox.PostAsync(friend, "wnf1 test", CancellationToken.None));
         friend.Server = "https://169.254.169.254";
+        await Assert.ThrowsAsync<IOException>(() => FriendInbox.PostAsync(friend, "wnf1 test", CancellationToken.None));
+        friend.Server = "https://router.home";
         await Assert.ThrowsAsync<IOException>(() => FriendInbox.PostAsync(friend, "wnf1 test", CancellationToken.None));
     }
 
@@ -150,23 +157,55 @@ public sealed class FriendSecurityTests : IDisposable
     }
 
     [Fact]
-    public async Task Add_friend_boundaries_reject_a_non_p256_card_before_saving_or_networking()
+    public async Task Add_friend_boundaries_reject_non_p256_or_unsafe_cards_before_saving_or_networking()
     {
         using var p384 = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP384);
-        var bad = new Friend
+        var badCurve = new Friend
         {
             Name = "Bad curve",
             Topic = "wnf-1234567890abcdefghijklmnopqrst",
             Key = FriendIdentity.Base64Url(p384.ExportSubjectPublicKeyInfo()),
             Server = "https://example.org",
         };
+        using var valid = FriendIdentity.Create("Valid", null);
+        var badServer = new Friend
+        {
+            Name = "Bad server",
+            Topic = "wnf-1234567890abcdefghijklmnopqrst",
+            Key = valid.PublicKey,
+            Server = "https://router.home",
+        };
         var settings = new AppSettings { Beam = false };
         var service = new FriendsService(settings, _ => Task.CompletedTask);
         service.EnsureMe();
-        await Assert.ThrowsAsync<ArgumentException>(() => service.RequestAddAsync(bad, TimeSpan.Zero, CancellationToken.None));
-        await Assert.ThrowsAsync<ArgumentException>(() => service.AddAsync(bad, tellThem: false));
+
+        await Assert.ThrowsAsync<ArgumentException>(() => service.RequestAddAsync(badCurve, TimeSpan.Zero, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => service.AddAsync(badCurve, tellThem: false));
+        await Assert.ThrowsAsync<ArgumentException>(() => service.RequestAddAsync(badServer, TimeSpan.Zero, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => service.AddAsync(badServer, tellThem: false));
         Assert.Empty(service.Friends);
         Assert.Empty(service.Pending);
+    }
+
+    [Fact]
+    public async Task Renewing_an_invite_revokes_earlier_codes()
+    {
+        using var relay = new FakeInboxServer();
+        string wasRelay = FriendIdentity.RelayServer;
+        FriendIdentity.RelayServer = relay.Url;
+        try
+        {
+            var settings = new AppSettings { Beam = false };
+            var service = new FriendsService(settings, _ => Task.CompletedTask);
+            var first = await service.InviteAsync(fresh: false, Net.Timeout());
+            var second = await service.InviteAsync(fresh: true, Net.Timeout());
+
+            Assert.NotEqual(first.Code, second.Code);
+            Assert.Same(second, Assert.Single(service.Invites));
+            Assert.True(first.Revoked);
+            Assert.DoesNotContain(service.Invites, i => i.Code == first.Code);
+        }
+        finally { FriendIdentity.RelayServer = wasRelay; }
     }
 
     [Fact]

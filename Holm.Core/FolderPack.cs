@@ -13,13 +13,7 @@ namespace WinNotch;
 /// </summary>
 internal static class FolderPack
 {
-    public static string TempFolder => PrivateStorage.TempFolder("Beam");
-    internal static string LegacyTempFolder => Path.Combine(Path.GetTempPath(), "Holm", "Beam");
-
-    internal static void SecureLegacyTemp()
-    {
-        try { PrivateStorage.SecureDataFolder(LegacyTempFolder); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-    }
+    public static string TempFolder => SecurityGuards.GetPrivateTempDirectory("Beam");
 
     /// <summary>"Holiday photos.zip" for C:\…\Holiday photos, "E.zip" for a drive; "(2)" and on if taken.</summary>
     public static string ZipPathFor(string folder, string tempFolder)
@@ -65,14 +59,15 @@ internal static class FolderPack
     /// </summary>
     public static (string Zip, int Skipped) Pack(string folder, string tempFolder, IProgress<double>? progress, CancellationToken ct)
     {
-        PrivateStorage.EnsureFolder(tempFolder);
+        SecurityGuards.EnsurePrivateDirectory(tempFolder);
         string zipPath = ZipPathFor(folder, tempFolder);
         var files = FilesOf(folder);
         long total = Math.Max(1, files.Sum(f => SafeLength(f.Path))), done = 0;
         int skipped = 0;
         try
         {
-            using var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create);
+            using var zipStream = SecurityGuards.OpenNewPrivateFile(zipPath);
+            using var zip = new ZipArchive(zipStream, ZipArchiveMode.Create);
             if (files.Count == 0) zip.CreateEntry(new DirectoryInfo(folder).Name + "/"); // an empty folder stays a folder
             foreach (var (path, entry) in files)
             {
@@ -81,7 +76,9 @@ internal static class FolderPack
                 {
                     using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                     var item = zip.CreateEntry(entry, CompressionLevel.Fastest); // photos and videos are packed already
-                    item.LastWriteTime = File.GetLastWriteTime(path);
+                    // A ZIP holds 1980 to 2107 only and throws outside it (files dated 1970 or 1601): those keep "now".
+                    var written = File.GetLastWriteTime(path);
+                    if (written.Year is >= 1980 and <= 2107) item.LastWriteTime = written;
                     using var output = item.Open();
                     input.CopyTo(output);
                     done += input.Length;

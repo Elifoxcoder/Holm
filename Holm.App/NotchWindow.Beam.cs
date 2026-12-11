@@ -69,10 +69,11 @@ public sealed partial class NotchWindow
     {
         try
         {
-            FolderPack.SecureLegacyTemp();
-            foreach (string folder in new[] { FolderPack.TempFolder, FolderPack.LegacyTempFolder })
-                if (Directory.Exists(folder) && !PrivateStorage.IsLink(folder))
-                    FolderPack.Forget(Directory.GetFiles(folder, "*.zip"), folder);
+            if (Directory.Exists(FolderPack.TempFolder))
+                FolderPack.Forget(Directory.GetFiles(FolderPack.TempFolder, "*.zip"), FolderPack.TempFolder);
+            string beamTemp = SecurityGuards.GetPrivateTempDirectory("Beam");
+            if (Directory.Exists(beamTemp))
+                FolderPack.Forget(Directory.GetFiles(beamTemp, "*.zip"), beamTemp);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
@@ -155,6 +156,9 @@ public sealed partial class NotchWindow
 
     void StopSharing()
     {
+        DiscardStreamOffer();
+        DiscardCallOffer();
+        _liveCall?.HangUp();
         _friends.Stop();
         _nearby?.Dispose();
         _nearby = null;
@@ -263,7 +267,7 @@ public sealed partial class NotchWindow
         if (_draggingOut || _busy) return;
         if (text && target?.Place == ShareTarget.ShelfPlace)
         {
-            ShowPeek(null, "A text can't go on the shelf", "", null);
+            ShowPeek(null, L10n.T("A text can't go on the shelf"), "", null);
             return;
         }
         if (target?.Place == ShareTarget.ShelfPlace)
@@ -273,19 +277,19 @@ public sealed partial class NotchWindow
         }
         if (!_settings.Beam)
         {
-            ShowPeek("", "Drop it on “Shelf” to keep it here", "", null);
+            ShowPeek("", L10n.T("Drop it on “Shelf” to keep it here"), "", null);
             return;
         }
         var paths = dropped.Where(File.Exists).ToList();
         var folders = _settings.SendFolders ? dropped.Where(Directory.Exists).ToList() : new List<string>();
         if (paths.Count == 0 && folders.Count == 0)
         {
-            ShowPeek("", dropped.Length > 0 ? "Folders can't be sent – zip them first" : "Nothing to send", "", null);
+            ShowPeek("", dropped.Length > 0 ? L10n.T("Folders can't be sent – zip them first") : L10n.T("Nothing to send"), "", null);
             return;
         }
         if (target == null)
         {
-            ShowPeek("", "Drop it on a person or on “Code”", "", null);
+            ShowPeek("", L10n.T("Drop it on a person or on “Code”"), "", null);
             return;
         }
         if (folders.Count > 0) _ = PackAndSendAsync(target, paths, folders);
@@ -308,7 +312,7 @@ public sealed partial class NotchWindow
     {
         var cts = BeginTask();
         string name = folders.Count == 1 ? Path.GetFileName(folders[0].TrimEnd('\\', '/')) is { Length: > 0 } one ? one : folders[0] : $"{folders.Count} folders";
-        ShowTask(FolderGlyph, ShareBlue, $"Packing {name}…", "As a ZIP, to send", 0, null, ("Cancel", CancelTask));
+        ShowTask(FolderGlyph, ShareBlue, L10n.Format("Packing {0}…", name), "As a ZIP, to send", 0, null, ("Cancel", CancelTask));
         var zips = new List<string>();
         int skipped = 0;
         try
@@ -316,7 +320,7 @@ public sealed partial class NotchWindow
             for (int i = 0; i < folders.Count; i++)
             {
                 int index = i;
-                var progress = new Progress<double>(p => ShowProgress($"Packing {name}", "As a ZIP, to send", (index + p) / folders.Count, sending: true));
+                var progress = new Progress<double>(p => ShowProgress(L10n.Format("Packing {0}", name), "As a ZIP, to send", (index + p) / folders.Count, sending: true));
                 var (zip, missed) = await Task.Run(() => FolderPack.Pack(folders[index], FolderPack.TempFolder, progress, cts.Token));
                 zips.Add(zip);
                 skipped += missed;
@@ -325,7 +329,7 @@ public sealed partial class NotchWindow
         catch (Exception ex)
         {
             FolderPack.Forget(zips, FolderPack.TempFolder);
-            Fail(ex, cts, "Couldn't pack the folder");
+            Fail(ex, cts, L10n.T("Couldn't pack the folder"));
             return;
         }
         if (skipped > 0) Diag.Log($"Packing: {skipped} file(s) couldn't be read and were left out");
@@ -333,8 +337,10 @@ public sealed partial class NotchWindow
         if (target.Place == ShareTarget.PhonePlace)
         {
             _busy = false;
+            HideTask(); // the packing card would stay for good if no link opens (no Wi-Fi)
             BeamToPhone(all);
-            _phoneZips.AddRange(zips); // until the link closes
+            if (_phone != null) _phoneZips.AddRange(zips); // until the link closes
+            else FolderPack.Forget(zips, FolderPack.TempFolder);
             return;
         }
         try { await SendFilesAsync(target, all); }
@@ -360,27 +366,23 @@ public sealed partial class NotchWindow
     {
         int files = _dragFiles.Length;
         bool beam = _settings.Beam;
-        string what = _pickText != null ? $"“{Path.GetFileName(_pickText)}”"
-            : files == 1 ? $"“{Path.GetFileName(_dragFiles[0].TrimEnd(Path.DirectorySeparatorChar))}”"
-            : files == 0 ? "0 files" : $"{Path.GetFileName(_dragFiles[0].TrimEnd(Path.DirectorySeparatorChar))} + {files - 1} more";
-        _shareTitle.Text = beam ? "Send " + what : what;
+        string what = _pickText != null ? L10n.T("the copied text") : files == 1 ? $"“{Path.GetFileName(_dragFiles[0].TrimEnd(Path.DirectorySeparatorChar))}”" : $"{files} files";
+        _shareTitle.Text = beam ? L10n.T("Send ") + what : what;
         var peers = beam ? _nearby?.Peers ?? Array.Empty<NearbyPeer>() : Array.Empty<NearbyPeer>();
         var friends = beam ? _friends.Friends : Array.Empty<Friend>();
-        // The account's other devices (the phone app, other PCs), wherever they are. A nearby peer can claim any
-        // display name, so it must never hide or replace one of these authenticated entries.
+        // The account's other devices (the phone app, other PCs), wherever they are. Never let an unauthenticated LAN peer hide an authenticated OwnDevice;
+        // instead, hide nearby LAN duplicates of our own authenticated account devices (keep friend LAN peers visible).
         var devices = beam ? _friends.OwnDevicesNow : Array.Empty<OwnDevice>();
-        // Only hide nearby LAN duplicates of our own authenticated account devices (keep nearby Holm / friend LAN peers visible).
         var ownNames = new HashSet<string>(devices.Select(d => d.Name.Trim()), StringComparer.OrdinalIgnoreCase);
         peers = peers.Where(p => !ownNames.Contains(p.Name.Trim())).ToList();
         int online = friends.Count(_friends.IsOnline);
-        _shareHint.Text = _pickFiles != null ? (beam ? "Click where it should go." : "Click Shelf to keep it here.")
-            : !beam ? "Drop it on Shelf to keep it here and drag it out later."
+        _shareHint.Text = _pickFiles != null ? (beam ? L10n.T("Click where it should go.") : L10n.T("Click Shelf to keep it here."))
+            : !beam ? L10n.T("Drop it on Shelf to keep it here and drag it out later.")
             : friends.Count > 0
-            ? "Drop it on a friend, on someone nearby, or on Code." + (online switch { 0 => "", 1 => " One friend is online.", _ => $" {online} friends are online." })
+            ? L10n.T("Drop it on a friend, on someone nearby, or on Code.") + (online switch { 0 => "", 1 => " One friend is online.", _ => L10n.Format(" {0} friends are online.", online) })
             : peers.Count == 0
-                ? "No one with HolyNotch on this network – drop it on Code to send it anywhere."
-                : "Drop it on a person, or on Code to send it anywhere.";
-        if (peers.Count > 0) _shareHint.Text += " Nearby devices are unauthenticated.";
+                ? L10n.T("No one with HolyNotch on this network – drop it on Code to send it anywhere.")
+                : L10n.T("Drop it on a person, or on Code to send it anywhere.");
 
         // Same people as shown: keep the chips, so the one under a still mouse stays highlighted.
         string shown = beam + "|" + string.Join("|", friends.Select(f => $"{f.Key} {f.Name} {f.Color} {f.Picture?.GetHashCode()}")
@@ -403,13 +405,15 @@ public sealed partial class NotchWindow
         foreach (var device in devices)
         {
             var chip = PersonChip(device.Name, new ShareTarget(null, Device: device));
-            ToolTip.SetTip(chip, "Your device, signed in to your HolyNotch account");
+            ToolTip.SetTip(chip, L10n.T("Your device, signed in to your HolyNotch account"));
             _shareTargets.Children.Add(chip);
         }
         foreach (var peer in peers.Take(6))
         {
-            var chip = PersonChip(peer.Name, new ShareTarget(peer));
-            ToolTip.SetTip(chip, "Nearby device · unauthenticated (name and identity are not verified)");
+            string label = peer.Authenticated ? peer.Name : L10n.Format("{0} (LAN)", peer.Name);
+            var chip = PersonChip(peer.Name, new ShareTarget(peer), displayName: label);
+            if (!peer.Authenticated)
+                ToolTip.SetTip(chip, L10n.T("Unverified device on this local network — check the 6-digit code when sending"));
             _shareTargets.Children.Add(chip);
         }
         if (beam) _shareTargets.Children.Add(PlaceChip("\uE8EA", PhoneIndigo, new ShareTarget(null, Place: ShareTarget.PhonePlace)));
@@ -425,7 +429,7 @@ public sealed partial class NotchWindow
             if (_onlineDots.TryGetValue(friend.Key, out var dot)) dot.IsVisible = _friends.IsOnline(friend);
     }
 
-    Border PersonChip(string name, ShareTarget target, bool isFriend = false)
+    Border PersonChip(string name, ShareTarget target, bool isFriend = false, string? displayName = null)
     {
         Control avatar = Avatar(FaceText(name), FaceBrush(name));
         if (isFriend)
@@ -450,7 +454,7 @@ public sealed partial class NotchWindow
             _onlineDots[target.Friend!.Key] = dot;
             avatar = badge;
         }
-        return ChipFor(avatar, name, target);
+        return ChipFor(avatar, displayName ?? name, target);
     }
 
     Border PlaceChip(string glyph, IBrush background, ShareTarget target) => ChipFor(Avatar(glyph, background, icon: true), target.Name, target);
@@ -535,7 +539,7 @@ public sealed partial class NotchWindow
     async Task SendNearbyAsync(NearbyPeer peer, List<string> paths, bool text = false)
     {
         var cts = BeginTask();
-        ShowTask("", ShareBlue, $"Checking nearby device {peer.Name}…", "Unauthenticated · waiting for their notch to answer", null, null, ("Cancel", CancelTask));
+        ShowTask("", ShareBlue, L10n.Format("Checking if {0} is available…", peer.Name), "Waiting for their notch to answer", null, null, ("Cancel", CancelTask));
         try
         {
             SecureChannel channel;
@@ -543,26 +547,31 @@ public sealed partial class NotchWindow
             catch (Exception ex) when (ex is IOException or SocketException || (ex is OperationCanceledException && !cts.IsCancellationRequested))
             {
                 Diag.Log($"Nearby availability check for {peer.Name} failed: {ex.Message}");
-                var friendFallback = _settings.Friends.FirstOrDefault(f => string.Equals(f.Name, peer.Name, StringComparison.OrdinalIgnoreCase));
-                if (friendFallback != null)
+                // AP/client isolation can block direct LAN TCP even when discovery succeeded: fall back to a uniquely matched authenticated friend.
+                if (FriendsService.FindUniqueByName(_friends.Friends, peer.Name) is { } friendFallback)
                 {
+                    Diag.Log($"Nearby connect to {peer.Name} failed; falling back to authenticated friend relay");
                     _busy = false;
                     await SendToFriendAsync(friendFallback, paths, text);
                     return;
                 }
-                EndTask("", RedBrush, $"{peer.Name} isn't available", $"Offline, HolyNotch closed, or the offer didn't reach them · Error {ErrorCodes.PartnerNoShow}");
+                EndTask("", RedBrush, L10n.Format("{0} isn't available", peer.Name),
+                        L10n.Format("Offline, HolyNotch closed, or the offer didn't reach them · Error {0}", ErrorCodes.PartnerNoShow));
                 return;
             }
             await using (channel)
             {
-                ShowTask("", ShareBlue, $"{peer.Name}'s notch is open", "Unauthenticated nearby device · waiting for them to accept…", null, null, ("Cancel", CancelTask));
+                string waitSubtitle = !channel.IsAuthenticated && !string.IsNullOrEmpty(channel.VerificationCode)
+                    ? L10n.Format("Check code {0} · waiting for them to accept…", channel.VerificationCode)
+                    : L10n.T("Waiting for them to accept…");
+                ShowTask("", ShareBlue, L10n.Format("{0}'s notch is open", peer.Name), waitSubtitle, null, null, ("Cancel", CancelTask));
                 bool accepted = await FileTransfer.SendAsync(channel, _friends.MyName, paths,
-                    new Progress<double>(p => ShowProgress($"Sending to {peer.Name}", Summary(paths), p, sending: true)), cts.Token, text);
-                if (accepted) { EndTask("", GreenBrush, $"Sent to {peer.Name}", Summary(paths)); CountSent(paths); }
-                else EndTask("", RedBrush, $"{peer.Name} declined", Summary(paths));
+                    new Progress<double>(p => ShowProgress(L10n.Format("Sending to {0}", peer.Name), Summary(paths), p, sending: true)), cts.Token, text);
+                if (accepted) { EndTask("", GreenBrush, L10n.Format("Sent to {0}", peer.Name), Summary(paths)); CountSent(paths); }
+                else EndTask("", RedBrush, L10n.Format("{0} declined", peer.Name), Summary(paths));
             }
         }
-        catch (Exception ex) { Fail(ex, cts, "Couldn't send"); }
+        catch (Exception ex) { Fail(ex, cts, L10n.T("Couldn't send")); }
     }
 
     async Task SendWithCodeAsync(List<string> paths, bool text = false)
@@ -572,23 +581,23 @@ public sealed partial class NotchWindow
         string code = ShareCode.Format(secret);
         _ownCodes.Add(code);
         bool copied = await TrySetClipboardAsync($"HolyNotch Beam code: {code}");
-        ShowTask("", ShareBlue, copied ? "Code copied – paste it to your friend" : "Send this code to your friend", code, null, null, ("Cancel", CancelTask));
+        ShowTask("", ShareBlue, copied ? L10n.T("Code copied – paste it to your friend") : L10n.T("Send this code to your friend"), code, null, null, (L10n.T("Cancel"), CancelTask));
         try
         {
             var (host, port) = RelayEndpoint();
             await using var stream = await RelayLink.ConnectWithRetryAsync(host, port, ShareCode.RelayToken(secret), TimeSpan.FromMinutes(15), cts.Token);
             await using var channel = new SecureChannel(stream, ShareCode.Key(secret), initiator: true);
-            ShowTask("", ShareBlue, "Your friend is connected", "Waiting for them to accept…", null, null, ("Cancel", CancelTask));
+            ShowTask("", ShareBlue, L10n.T("Your friend is connected"), L10n.T("Waiting for them to accept…"), null, null, (L10n.T("Cancel"), CancelTask));
             bool accepted = await FileTransfer.SendAsync(channel, _friends.MyName, paths,
-                new Progress<double>(p => ShowProgress("Sending", Summary(paths), p, sending: true)), cts.Token, text);
+                new Progress<double>(p => ShowProgress(L10n.T("Sending"), Summary(paths), p, sending: true)), cts.Token, text);
             if (accepted) { EndTask("", GreenBrush, "Sent", Summary(paths)); CountSent(paths); }
-            else EndTask("", RedBrush, "Your friend declined", Summary(paths));
+            else EndTask("", RedBrush, L10n.T("Your friend declined"), Summary(paths));
         }
         catch (OperationCanceledException) when (!cts.IsCancellationRequested)
         {
-            EndTask("", RedBrush, "The code expired", "No one used it within 15 minutes");
+            EndTask("", RedBrush, L10n.T("The code expired"), L10n.T("No one used it within 15 minutes"));
         }
-        catch (Exception ex) { Fail(ex, cts, "Couldn't send"); }
+        catch (Exception ex) { Fail(ex, cts, L10n.T("Couldn't send")); }
     }
 
     /// <summary>
@@ -599,23 +608,25 @@ public sealed partial class NotchWindow
     async Task SendToFriendAsync(Friend friend, List<string> paths, bool text = false, QueuedSend? queued = null, OwnDevice? device = null)
     {
         var cts = BeginTask();
-        ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), $"Asking {friend.Name}…", Summary(paths), null, null, ("Cancel", CancelTask), textIcon: true);
+        ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), L10n.Format("Asking {0}…", friend.Name), Summary(paths), null, null, ("Cancel", CancelTask), textIcon: true);
         try
         {
             byte[] secret = ShareCode.NewSecret();
             if (device != null) await _friends.InviteDeviceAsync(device, secret, cts.Token);
             else await _friends.InviteAsync(friend, secret, cts.Token);
-            ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), $"Checking if {friend.Name} is available…", "Waiting for their notch to answer", null, null, ("Cancel", CancelTask), textIcon: true);
+            ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), L10n.Format("Checking if {0} is available…", friend.Name), "Waiting for their notch to answer", null, null, ("Cancel", CancelTask), textIcon: true);
             var (host, port) = RelayEndpoint();
             using var connectedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
             if (device != null)
             {
+                var reInviteToken = connectedCts.Token;
+                // Re-send the device invitation after 10 s if the other device hasn't reached the relay yet.
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(10), connectedCts.Token);
-                        await _friends.InviteDeviceAsync(device, secret, connectedCts.Token);
+                        await Task.Delay(TimeSpan.FromSeconds(10), reInviteToken).ConfigureAwait(false);
+                        await _friends.InviteDeviceAsync(device, secret, reInviteToken).ConfigureAwait(false);
                     }
                     catch { }
                 });
@@ -623,11 +634,11 @@ public sealed partial class NotchWindow
             await using var stream = await RelayLink.ConnectWithRetryAsync(host, port, ShareCode.RelayToken(secret), FriendsService.SendPatience, cts.Token);
             connectedCts.Cancel();
             await using var channel = new SecureChannel(stream, ShareCode.Key(secret), initiator: true);
-            ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), $"{friend.Name}'s notch is open", "Waiting for them to accept…", null, null, ("Cancel", CancelTask), textIcon: true);
+            ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), L10n.Format("{0}'s notch is open", friend.Name), "Waiting for them to accept…", null, null, ("Cancel", CancelTask), textIcon: true);
             bool accepted = await FileTransfer.SendAsync(channel, _friends.MyName, paths,
-                new Progress<double>(p => ShowProgress($"Sending to {friend.Name}", Summary(paths), p, sending: true)), cts.Token, text);
-            if (accepted) { EndTask("", GreenBrush, $"Sent to {friend.Name}", Summary(paths)); CountSent(paths); }
-            else EndTask("", RedBrush, $"{friend.Name} declined", Summary(paths));
+                new Progress<double>(p => ShowProgress(L10n.Format("Sending to {0}", friend.Name), Summary(paths), p, sending: true)), cts.Token, text);
+            if (accepted) { EndTask("", GreenBrush, L10n.Format("Sent to {0}", friend.Name), Summary(paths)); CountSent(paths); }
+            else EndTask("", RedBrush, L10n.Format("{0} declined", friend.Name), Summary(paths));
             if (queued != null) Unqueue(queued); // delivered, or they said no
         }
         catch (OperationCanceledException) when (!cts.IsCancellationRequested)
@@ -642,19 +653,20 @@ public sealed partial class NotchWindow
             else if (device != null)
             {
                 _friends.AskForDevices();
-                EndTask("", RedBrush, $"{friend.Name} isn't available", $"HolyNotch isn't open there right now · Error {ErrorCodes.PartnerNoShow}");
+                EndTask("", RedBrush, L10n.Format("{0} isn't available", friend.Name),
+                        L10n.Format("HolyNotch isn't open there right now · Error {0}", ErrorCodes.PartnerNoShow));
             }
             else if (_settings.SendLater)
             {
                 var send = Enqueue(friend, paths, text);
-                EndTask(LaterGlyph, TimerOrange, $"Couldn't reach {friend.Name} right now", "It goes once you're both online",
-                        ("Don't send", () => { HideTask(); Unqueue(send); }));
+                EndTask(LaterGlyph, TimerOrange, L10n.Format("Couldn't reach {0} right now", friend.Name), "It goes once you're both online",
+                        (L10n.T("Don't send"), () => { HideTask(); Unqueue(send); }));
                 _taskHide.Interval = TimeSpan.FromSeconds(8);
                 _taskHide.Start();
             }
-            else EndTask("", RedBrush, $"{friend.Name} isn't available", "They're offline or HolyNotch is closed");
+            else EndTask("", RedBrush, L10n.Format("{0} isn't available", friend.Name), "They're offline or HolyNotch is closed");
         }
-        catch (Exception ex) { Fail(ex, cts, "Couldn't send"); }
+        catch (Exception ex) { Fail(ex, cts, L10n.T("Couldn't send")); }
     }
 
     // ───────────── receiving ─────────────
@@ -662,7 +674,7 @@ public sealed partial class NotchWindow
     /// <summary>A friend left a note: they want to send something. Their notch waits on the relay.</summary>
     void OnFriendFiles(Friend friend, byte[] secret)
     {
-        if (_busy || _hiddenForFullscreen || !_settings.Beam)
+        if (_busy || _hiddenForFullscreen || HiddenByChoice || !_settings.Beam)
         {
             // Say no straight away, rather than leave them waiting.
             Diag.Log($"Declining {friend.Name}: busy");
@@ -675,21 +687,21 @@ public sealed partial class NotchWindow
     async Task ReceiveFromFriendAsync(Friend friend, byte[] secret)
     {
         var cts = BeginTask();
-        ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), $"{friend.Name} is sending you something", "Connecting…", null, null, ("Cancel", CancelTask), textIcon: true);
+        ShowTask(FaceText(friend.Name), FaceBrush(friend.Name), L10n.Format("{0} is sending you something", friend.Name), "Connecting…", null, null, ("Cancel", CancelTask), textIcon: true);
         try
         {
             var (host, port) = RelayEndpoint();
             await using var stream = await RelayLink.ConnectWithRetryAsync(host, port, ShareCode.RelayToken(secret), TimeSpan.FromMinutes(2), cts.Token);
             await using var channel = new SecureChannel(stream, ShareCode.Key(secret), initiator: false);
             // The note proved who it is, so show the name we know them by, not the one their notch sends.
-            // Same-account devices accept automatically without an Accept/Decline prompt.
+            // Same-account devices accept automatically without prompting.
             await ReceiveIntoDownloadsAsync(channel, cts, knownSender: friend.Name, autoAccept: _friends.IsMe(friend));
         }
         catch (OperationCanceledException) when (!cts.IsCancellationRequested)
         {
-            EndTask("", RedBrush, $"{friend.Name} is gone", "They cancelled or went offline");
+            EndTask("", RedBrush, L10n.Format("{0} is gone", friend.Name), "They cancelled or went offline");
         }
-        catch (Exception ex) { Fail(ex, cts, "Couldn't receive"); }
+        catch (Exception ex) { Fail(ex, cts, L10n.T("Couldn't receive")); }
     }
 
     async Task DeclineAsync(byte[] secret)
@@ -712,13 +724,13 @@ public sealed partial class NotchWindow
         _addBack.RemoveAll(f => f.Key == card.Key);
         _addBack.Add(card);
         _social?.Raise();
-        if (_busy || _taskVisible || _hiddenForFullscreen)
+        if (_busy || _taskVisible || _hiddenForFullscreen || HiddenByChoice)
         {
-            ShowPeek("", $"{card.Name} added you", "", null);
+            ShowPeek("", L10n.Format("{0} added you", card.Name), "", null);
             return;
         }
-        ShowTask(FaceText(card.Name), FaceBrush(card.Name), $"{card.Name} added you as a friend", "Add them back to send each other files",
-                 null, ("Add back", () => { HideTask(); _ = AddFriendAsync(card, tellThem: false); }), ("Not now", HideTask), textIcon: true);
+        ShowTask(FaceText(card.Name), FaceBrush(card.Name), L10n.Format("{0} added you as a friend", card.Name), "Add them back to send each other files",
+                 null, (L10n.T("Add back"), () => { HideTask(); _ = AddFriendAsync(card, tellThem: false); }), (L10n.T("Not now"), HideTask), textIcon: true);
         _taskHide.Interval = TimeSpan.FromSeconds(30);
         _taskHide.Start();
     }
@@ -726,9 +738,9 @@ public sealed partial class NotchWindow
     void OnFriendRequested(Friend card, string requestId)
     {
         if (_friends.Find(card.Key) != null) return;
-        if (_busy || _taskVisible || _hiddenForFullscreen)
+        if (_busy || _taskVisible || _hiddenForFullscreen || HiddenByChoice)
         {
-            ShowPeek("", $"{card.Name} wants to be your friend", "", null, seconds: 4);
+            ShowPeek("", L10n.Format("{0} wants to be your friend", card.Name), "", null, seconds: 4);
             return;
         }
         ShowFriendRequest(card, requestId);
@@ -737,9 +749,9 @@ public sealed partial class NotchWindow
     void ShowFriendRequest(Friend card, string requestId)
     {
         _shownFriendRequestId = requestId;
-        ShowTask(FaceText(card.Name), FaceBrush(card.Name), $"{card.Name} wants to be your friend", "Accept to add each other to your lists",
-            null, ("Accept", () => _ = AnswerFriendRequestAsync(card, requestId, accepted: true)),
-            ("Decline", () => _ = AnswerFriendRequestAsync(card, requestId, accepted: false)), textIcon: true);
+        ShowTask(FaceText(card.Name), FaceBrush(card.Name), L10n.Format("{0} wants to be your friend", card.Name), "Accept to add each other to your lists",
+            null, (L10n.T("Accept"), () => _ = AnswerFriendRequestAsync(card, requestId, accepted: true)),
+            (L10n.T("Decline"), () => _ = AnswerFriendRequestAsync(card, requestId, accepted: false)), textIcon: true);
         _taskHide.Interval = TimeSpan.FromSeconds(30);
         _taskHide.Start();
     }
@@ -752,7 +764,7 @@ public sealed partial class NotchWindow
             _shownFriendRequestId = null;
             HideTask();
         }
-        ShowPeek("", $"{card.Name} cancelled the friend request", "", null, seconds: 4);
+        ShowPeek("", L10n.Format("{0} cancelled the friend request", card.Name), "", null, seconds: 4);
         ShowNextFriendRequest();
     }
 
@@ -760,7 +772,7 @@ public sealed partial class NotchWindow
     {
         if (_addBack.RemoveAll(f => f.Key == friend.Key) > 0) _social?.Raise();
         if (_sharing) { RefreshShareTargets(); ApplyState(animate: true); }
-        ShowPeek("", $"{friend.Name} removed you", "", null, seconds: 4);
+        ShowPeek("", L10n.Format("{0} removed you", friend.Name), "", null, seconds: 4);
     }
 
     async Task AddFriendAsync(Friend card, bool tellThem)
@@ -768,34 +780,34 @@ public sealed partial class NotchWindow
         if (_addBack.RemoveAll(f => f.Key == card.Key) > 0) _social?.Raise();
         if (_friends.Find(card.Key) != null)
         {
-            ShowPeek("", $"{card.Name} is already your friend", "", null, seconds: 4);
+            ShowPeek("", L10n.Format("{0} is already your friend", card.Name), "", null, seconds: 4);
             return;
         }
         if (!tellThem)
         {
             await _friends.AddAsync(card, tellThem: false);
-            ShowPeek("", $"{card.Name} is now a friend", "", null, seconds: 4);
+            ShowPeek("", L10n.Format("{0} is now a friend", card.Name), "", null, seconds: 4);
             if (_sharing) { RefreshShareTargets(); ApplyState(animate: true); }
             return;
         }
 
         var cts = BeginTask();
-        ShowTask(FaceText(card.Name), FaceBrush(card.Name), $"Asking {card.Name}…", "Waiting for them to accept or decline",
-            null, null, ("Cancel", CancelTask), textIcon: true);
+        ShowTask(FaceText(card.Name), FaceBrush(card.Name), L10n.Format("Asking {0}…", card.Name), "Waiting for them to accept or decline",
+            null, null, (L10n.T("Cancel"), CancelTask), textIcon: true);
         try
         {
             var result = await _friends.RequestAddAsync(card, TimeSpan.FromMinutes(2), cts.Token);
             if (result == FriendRequestResult.Accepted)
             {
-                EndTask("", ShareBlue, $"You and {card.Name} are now friends", "You can send each other files");
+                EndTask("", ShareBlue, L10n.Format("You and {0} are now friends", card.Name), "You can send each other files");
                 if (_sharing) { RefreshShareTargets(); ApplyState(animate: true); }
             }
             else if (result == FriendRequestResult.Declined)
-                EndTask("", RedBrush, $"{card.Name} declined", "They weren't added to your friends list");
+                EndTask("", RedBrush, L10n.Format("{0} declined", card.Name), "They weren't added to your friends list");
             else
-                EndTask("", ShareBlue, $"Request sent to {card.Name}", "You'll be friends as soon as they accept");
+                EndTask("", ShareBlue, L10n.Format("Request sent to {0}", card.Name), "You'll be friends as soon as they accept");
         }
-        catch (Exception ex) { Fail(ex, cts, "Couldn't add friend"); }
+        catch (Exception ex) { Fail(ex, cts, L10n.T("Couldn't add friend")); }
     }
 
     async Task AnswerFriendRequestAsync(Friend card, string requestId, bool accepted)
@@ -807,43 +819,76 @@ public sealed partial class NotchWindow
             await _friends.RespondToFriendRequestAsync(card, requestId, accepted);
             if (accepted && _friends.Find(card.Key) != null)
             {
-                ShowPeek("", $"You and {card.Name} are now friends", "", null, seconds: 4);
+                ShowPeek("", L10n.Format("You and {0} are now friends", card.Name), "", null, seconds: 4);
                 if (_sharing) { RefreshShareTargets(); ApplyState(animate: true); }
             }
-            else if (!accepted) ShowPeek("", $"Declined {card.Name}'s request", "", null, seconds: 4);
+            else if (!accepted) ShowPeek("", L10n.Format("Declined {0}'s request", card.Name), "", null, seconds: 4);
         }
         catch (Exception ex)
         {
             Diag.Log($"Couldn't answer {card.Name}'s friend request: {ex.Message}");
-            ShowPeek("", "Couldn't answer friend request", ex.Message, RedBrush, seconds: 5);
+            ShowPeek("", L10n.T("Couldn't answer friend request"), ex.Message, RedBrush, seconds: 5);
         }
         ShowNextFriendRequest();
     }
 
     void ShowNextFriendRequest()
     {
-        if (!_taskVisible && !_busy && _friends.Incoming.FirstOrDefault() is { } request)
+        if (!_taskVisible && !_busy && !_hiddenForFullscreen && !HiddenByChoice && _friends.Incoming.FirstOrDefault() is { } request)
             ShowFriendRequest(request.Card, request.RequestId);
     }
 
-    /// <summary>Someone on the network connected (worker thread). We answer on the UI thread; busy means no.</summary>
-    Task OnNearbyIncoming(SecureChannel channel, string from, CancellationToken ct)
-        => Dispatcher.UIThread.InvokeAsync(async () =>
+    /// <summary>Someone on the network connected (worker thread). Only takes the notch once a valid Offer arrives.</summary>
+    async Task OnNearbyIncoming(SecureChannel channel, string from)
+    {
+        if (!_settings.Beam)
         {
-            if (_busy || _hiddenForFullscreen || !_settings.Beam)
-            {
-                await FileTransfer.ReceiveAsync(channel, _ => Task.FromResult(false), _shell.DownloadsFolder(), null, ct);
-                return;
-            }
-            var cts = BeginTask();
-            try { await ReceiveIntoDownloadsAsync(channel, cts, nearbyUnauthenticated: true); }
-            catch (Exception ex) { Fail(ex, cts, "Couldn't receive"); }
-        });
+            await FileTransfer.ReceiveAsync(channel, _ => Task.FromResult(false), _shell.DownloadsFolder(), null, CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+        CancellationTokenSource? taskCts = null;
+        CancellationTokenRegistration? cancelLink = null;
+        using var receiveCts = new CancellationTokenSource();
+        string sender = "";
+        string? sas = !channel.IsAuthenticated ? channel.VerificationCode : null;
+        bool unverifiedLan = !channel.IsAuthenticated;
+        try
+        {
+            var saved = await FileTransfer.ReceiveAsync(channel,
+                (offer, decisionToken) => Dispatcher.UIThread.InvokeAsync(async () =>
+                {
+                    if (_busy || _hiddenForFullscreen || HiddenByChoice || !_settings.Beam) return false;
+                    taskCts = BeginTask();
+                    cancelLink = taskCts.Token.Register(() => { try { receiveCts.Cancel(); } catch (ObjectDisposedException) { } });
+                    sender = offer.Sender;
+                    return await AskAsync(offer, decisionToken, sas, unverifiedLan);
+                }),
+                offer => offer.IsText && _settings.BeamText ? TextInbox : _shell.DownloadsFolder(),
+                new Progress<double>(p => Dispatcher.UIThread.Post(() => ShowProgress(L10n.Format("Receiving from {0}", sender), "Saving to Downloads", p, sending: false))),
+                receiveCts.Token).ConfigureAwait(false);
+
+            if (taskCts == null) return;
+            await Dispatcher.UIThread.InvokeAsync(() => FinishReceivedAsync(saved, sender));
+        }
+        catch (FileTransfer.SenderCancelledException)
+        {
+            if (taskCts != null) Dispatcher.UIThread.Post(() => EndTask("", RedBrush, L10n.T("Sender cancelled"), L10n.T("They cancelled before you responded")));
+        }
+        catch (Exception ex)
+        {
+            if (taskCts != null) Dispatcher.UIThread.Post(() => Fail(ex, taskCts, L10n.T("Couldn't receive")));
+            else Diag.Log("Nearby incoming dropped before offer: " + ex.GetType().Name);
+        }
+        finally
+        {
+            cancelLink?.Dispose();
+        }
+    }
 
     /// <summary>A copied code: offer to fetch the file, or to add the friend. Our own codes and ones already asked about are skipped.</summary>
     async Task OnClipboardForBeamAsync()
     {
-        if (!_settings.Beam || _busy || _taskVisible || _hiddenForFullscreen || Clipboard is not { } clipboard) return;
+        if (!_settings.Beam || _busy || _taskVisible || _hiddenForFullscreen || HiddenByChoice || Clipboard is not { } clipboard) return;
         try
         {
             if (await PrivacyOfClipboardAsync(clipboard) != ClipPrivacy.Keep) return; // a password: not ours to read
@@ -853,8 +898,8 @@ public sealed partial class NotchWindow
             {
                 if (_friends.IsMe(card) || _friends.Find(card.Key) != null || card.Key == _lastOfferedFriend) return;
                 _lastOfferedFriend = card.Key;
-                ShowTask(FaceText(card.Name), FaceBrush(card.Name), $"Add {card.Name} as a friend?", "Then you can beam each other files, anywhere",
-                         null, ("Add", () => { HideTask(); _ = AddFriendAsync(card, tellThem: true); }), ("Not now", HideTask), textIcon: true);
+                ShowTask(FaceText(card.Name), FaceBrush(card.Name), L10n.Format("Add {0} as a friend?", card.Name), "Then you can beam each other files, anywhere",
+                         null, ("Add", () => { HideTask(); _ = AddFriendAsync(card, tellThem: true); }), (L10n.T("Not now"), HideTask), textIcon: true);
                 _taskHide.Interval = TimeSpan.FromSeconds(20);
                 _taskHide.Start();
                 return;
@@ -862,8 +907,8 @@ public sealed partial class NotchWindow
             if (!ShareCode.TryFind(text, out var secret, out var code)) return;
             if (_ownCodes.Contains(code) || code == _lastOfferedCode) return;
             _lastOfferedCode = code;
-            ShowTask("", ShareBlue, "HolyNotch code copied", "Get the file your friend is sending?", null,
-                     ("Receive", () => _ = ReceiveWithCodeAsync(secret)), ("Not now", HideTask));
+            ShowTask("", ShareBlue, L10n.T("HolyNotch code copied"), L10n.T("Get the file your friend is sending?"), null,
+                     ("Receive", () => _ = ReceiveWithCodeAsync(secret)), (L10n.T("Not now"), HideTask));
             _taskHide.Interval = TimeSpan.FromSeconds(20);
             _taskHide.Start();
         }
@@ -873,7 +918,7 @@ public sealed partial class NotchWindow
     async Task ReceiveWithCodeAsync(byte[] secret)
     {
         var cts = BeginTask();
-        ShowTask("", ShareBlue, "Connecting…", "Waiting for the sender", null, null, ("Cancel", CancelTask));
+        ShowTask("", ShareBlue, L10n.T("Connecting…"), L10n.T("Waiting for the sender"), null, null, (L10n.T("Cancel"), CancelTask));
         try
         {
             var (host, port) = RelayEndpoint();
@@ -883,13 +928,12 @@ public sealed partial class NotchWindow
         }
         catch (OperationCanceledException) when (!cts.IsCancellationRequested)
         {
-            EndTask("", RedBrush, "No sender found", "The code expired or was already used");
+            EndTask("", RedBrush, L10n.T("No sender found"), L10n.T("The code expired or was already used"));
         }
-        catch (Exception ex) { Fail(ex, cts, "Couldn't receive"); }
+        catch (Exception ex) { Fail(ex, cts, L10n.T("Couldn't receive")); }
     }
 
-    async Task ReceiveIntoDownloadsAsync(SecureChannel channel, CancellationTokenSource cts, string? knownSender = null,
-                                          bool nearbyUnauthenticated = false, bool autoAccept = false)
+    async Task ReceiveIntoDownloadsAsync(SecureChannel channel, CancellationTokenSource cts, string? knownSender = null, bool autoAccept = false)
     {
         string sender = "";
         IReadOnlyList<string>? saved;
@@ -904,51 +948,67 @@ public sealed partial class NotchWindow
                     if (autoAccept)
                     {
                         bool text = offer.IsText && _settings.BeamText;
-                        ShowTask("", ShareBlue, $"Receiving from {offer.Sender}", text ? "Copying it" : "Saving to Downloads", 0, null, ("Cancel", CancelTask));
+                        ShowTask("", ShareBlue, L10n.Format("Receiving from {0}", offer.Sender),
+                                 text ? L10n.T("Copying it") : L10n.T("Saving to Downloads"), 0, null, (L10n.T("Cancel"), CancelTask), beamTransfer: true);
                         return Task.FromResult(true);
                     }
-                    return AskAsync(offer, decisionToken, nearbyUnauthenticated);
+                    return AskAsync(offer, decisionToken);
                 }),
                 offer => offer.IsText && _settings.BeamText ? TextInbox : _shell.DownloadsFolder(),
-                new Progress<double>(p => ShowProgress($"Receiving from {sender}", "Saving to Downloads", p, sending: false)), cts.Token);
+                new Progress<double>(p => ShowProgress(L10n.Format("Receiving from {0}", sender), "Saving to Downloads", p, sending: false)), cts.Token);
         }
         catch (FileTransfer.SenderCancelledException)
         {
-            EndTask("", RedBrush, "Sender cancelled", "They cancelled before you responded");
+            EndTask("", RedBrush, L10n.T("Sender cancelled"), L10n.T("They cancelled before you responded"));
             return;
         }
+        await FinishReceivedAsync(saved, sender);
+    }
+
+    async Task FinishReceivedAsync(IReadOnlyList<string>? saved, string sender)
+    {
         if (saved != null && saved.Count == 1 && saved[0].StartsWith(TextInbox, StringComparison.OrdinalIgnoreCase))
         {
             await TakeBeamedTextAsync(saved[0], sender);
             return;
         }
-        if (saved == null) { EndTask("", RedBrush, "Declined", $"Nothing was saved from {sender}"); return; }
+        if (saved == null) { EndTask("", RedBrush, "Declined", L10n.Format("Nothing was saved from {0}", sender)); return; }
         string first = saved[0];
-        // As a finished browser download: open a safe file, or only show a program/script/shortcut in its folder.
-        (string Label, Action Act)? open = FileTransfer.IsDangerousToOpen(first)
-            ? null : ("Open", () => { HideTask(); OpenReceivedFile(first); });
-        EndTask("", GreenBrush, $"Saved {Path.GetFileName(first)}",
-                $"{string.Join(", ", saved.Select(Path.GetFileName))} · From {sender} · in Downloads",
-                open, ("Show", () => { HideTask(); _shell.Reveal(first); }));
+        string firstName = Path.GetFileName(first);
+        string title = saved.Count == 1 ? L10n.Format("Saved {0}", firstName) : L10n.Format("Saved {0} +{1} more", firstName, saved.Count - 1);
+        string subtitle = L10n.Format("From {0} · in Downloads", sender);
+        if (SecurityGuards.IsDangerousOpenExtension(first))
+        {
+            EndTask("", GreenBrush, title, subtitle,
+                    (L10n.T("Show"), () => { HideTask(); Try(() => _shell.Reveal(first)); }));
+        }
+        else
+        {
+            EndTask("", GreenBrush, title, subtitle,
+                    (L10n.T("Open"), () => { HideTask(); Try(() => _shell.Open(first)); }),
+                    (L10n.T("Show"), () => { HideTask(); Try(() => _shell.Reveal(first)); }));
+        }
         _taskHide.Interval = TimeSpan.FromSeconds(8);
         _taskHide.Start();
     }
 
     /// <summary>The question in the notch. No answer within a minute counts as no.</summary>
-    async Task<bool> AskAsync(ShareOffer offer, CancellationToken ct, bool unauthenticated = false)
+    async Task<bool> AskAsync(ShareOffer offer, CancellationToken ct, string? verificationCode = null, bool unverifiedLan = false)
     {
         var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         bool text = offer.IsText && _settings.BeamText;
-        string who = unauthenticated ? $"{offer.Sender} (nearby, unauthenticated)" : offer.Sender;
-        ShowTask(FaceText(offer.Sender), FaceBrush(offer.Sender), text ? $"Text from {who}" : $"{who} wants to send you",
-                 text ? $"{offer.Files[0].Name} · Copy it to your clipboard?" : Summary(offer), null,
-                 (text ? "Copy" : "Accept", () => { _acceptTick = Environment.TickCount64; answer.TrySetResult(true); }), ("Decline", () => answer.TrySetResult(false)), textIcon: true);
+        string who = unverifiedLan ? L10n.Format("{0} (LAN)", offer.Sender) : offer.Sender;
+        string title = text ? L10n.Format("Text from {0}", who) : L10n.Format("{0} wants to send you", who);
+        string detail = text ? L10n.T("Copy it to your clipboard?") : Summary(offer);
+        string subtitle = !string.IsNullOrEmpty(verificationCode) ? L10n.Format("Code {0} · {1}", verificationCode, detail) : detail;
+        ShowTask(FaceText(offer.Sender), FaceBrush(offer.Sender), title, subtitle, null,
+                 (text ? "Copy" : L10n.T("Accept"), () => { _acceptTick = Environment.TickCount64; answer.TrySetResult(true); }), (L10n.T("Decline"), () => answer.TrySetResult(false)), textIcon: true);
         PlayIncomingFileSound();
         using (ct.Register(() => answer.TrySetResult(false)))
         {
             var finished = await Task.WhenAny(answer.Task, Task.Delay(TimeSpan.FromSeconds(60), CancellationToken.None));
             bool accepted = finished == answer.Task && answer.Task.Result;
-            if (accepted) ShowTask("", ShareBlue, $"Receiving from {offer.Sender}", text ? "Copying it" : "Saving to Downloads", 0, null, ("Cancel", CancelTask));
+            if (accepted) ShowTask("", ShareBlue, L10n.Format("Receiving from {0}", who), text ? "Copying it" : "Saving to Downloads", 0, null, ("Cancel", CancelTask), beamTransfer: true);
             return accepted;
         }
     }
@@ -975,27 +1035,33 @@ public sealed partial class NotchWindow
         var now = DateTime.UtcNow;
         if (fraction > 0 && fraction < 1 && now - _lastProgressUi < TimeSpan.FromMilliseconds(150)) return;
         _lastProgressUi = now;
-        ShowTask(sending ? "" : "", ShareBlue, title, $"{subtitle} · {Math.Round(fraction * 100)}%", fraction, null, ("Cancel", CancelTask));
+        ShowTask(sending ? "" : "", ShareBlue, title, $"{subtitle} · {Math.Round(fraction * 100)}%", fraction, null, (L10n.T("Cancel"), CancelTask), beamTransfer: true);
     }
 
     void EndTask(string icon, IBrush circle, string title, string subtitle,
-                 (string Label, Action Act)? primary = null, (string Label, Action Act)? secondary = null)
+                 (string Label, Action Act)? primary = null, (string Label, Action Act)? secondary = null, bool textIcon = false)
     {
         _busy = false;
-        ShowTask(icon, circle, title, subtitle, null, primary, secondary ?? ("OK", HideTask));
+        ShowTask(icon, circle, title, subtitle, null, primary, secondary ?? (L10n.T("OK"), HideTask), textIcon: textIcon);
         _taskHide.Interval = TimeSpan.FromSeconds(5);
         _taskHide.Start();
+    }
+
+    static string DescribeError(Exception ex)
+    {
+        var (code, reason) = ErrorCodes.Of(ex);
+        return L10n.Format("Error {0} · {1}", code, L10n.T(reason));
     }
 
     void Fail(Exception ex, CancellationTokenSource cts, string title)
     {
         if (ex is OperationCanceledException && cts.IsCancellationRequested)
         {
-            EndTask("", RedBrush, "Cancelled", "");
+            EndTask("", RedBrush, L10n.T("Cancelled"), "");
             return;
         }
         Diag.Log($"{title}: {ErrorCodes.Of(ex).Code}: {ex}");
-        EndTask("", RedBrush, title, ErrorCodes.Describe(ex));
+        EndTask("", RedBrush, title, DescribeError(ex));
         // Long enough to read (or photograph) the code.
         _taskHide.Interval = TimeSpan.FromSeconds(10);
         _taskHide.Start();
@@ -1005,15 +1071,16 @@ public sealed partial class NotchWindow
 
     async Task ReceiveCopiedCodeAsync()
     {
+        if (_busy) return; // a second task would dispose the running one's cancellation and share its card
         string? text = Clipboard is { } clipboard ? await clipboard.TryGetTextAsync() : null;
-        if (!ShareCode.TryFind(text, out var secret, out var code))
+        if (_busy || !ShareCode.TryFind(text, out var secret, out var code))
         {
-            ShowPeek("", "Copy your friend's HolyNotch code first", "", null);
+            ShowPeek("", L10n.T("Copy your friend's HolyNotch code first"), "", null);
             return;
         }
         if (_ownCodes.Contains(code))
         {
-            ShowPeek("", "That's your own code – send it to a friend", "", null);
+            ShowPeek("", L10n.T("That's your own code – send it to a friend"), "", null);
             return;
         }
         _lastOfferedCode = code;
@@ -1030,8 +1097,7 @@ public sealed partial class NotchWindow
     }
 
     static string Summary(ShareOffer offer)
-        => offer.Files.Count == 1 ? $"{offer.Files[0].Name} · {Size(offer.TotalBytes)}"
-                                  : $"{offer.Files[0].Name} + {offer.Files.Count - 1} more · {Size(offer.TotalBytes)}";
+        => offer.Files.Count == 1 ? $"{offer.Files[0].Name} · {Size(offer.TotalBytes)}" : L10n.Format("{0} +{1} more · {2}", offer.Files[0].Name, offer.Files.Count - 1, Size(offer.TotalBytes));
 
     static string Size(long bytes) => bytes switch
     {

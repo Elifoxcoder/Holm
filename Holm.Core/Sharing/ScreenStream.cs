@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -51,11 +53,11 @@ public static class StreamProtocol
     /// <summary>Derives a deterministic 32-byte reconnect secret for attempt 1..N so both sides meet on the relay without a new invite.</summary>
     public static byte[] ReconnectSecret(byte[] originalSecret, int attempt)
     {
-        var label = System.Text.Encoding.UTF8.GetBytes($"holm-stream-reconnect:{attempt}");
-        var input = new byte[originalSecret.Length + label.Length];
+        byte[] label = Encoding.UTF8.GetBytes($"holm-stream-reconnect:{attempt}");
+        byte[] input = new byte[originalSecret.Length + label.Length];
         originalSecret.CopyTo(input, 0);
         label.CopyTo(input, originalSecret.Length);
-        return System.Security.Cryptography.SHA256.HashData(input);
+        return SHA256.HashData(input);
     }
 
     public static byte[] FrameMessage(byte[] jpeg)
@@ -83,13 +85,7 @@ public static class StreamProtocol
             try { message = await channel.ReceiveAsync(quiet.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                // Tell the streamer we closed intentionally so they don't wait to reconnect.
-                try
-                {
-                    using var bye = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
-                    await channel.SendAsync(new[] { End }, bye.Token).ConfigureAwait(false);
-                }
-                catch { }
+                await SendCleanEndAsync(channel).ConfigureAwait(false);
                 throw;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; } // silence
@@ -98,13 +94,32 @@ public static class StreamProtocol
             {
                 case Frame when message.Length > 1:
                     frame(message[1..]);
-                    if (paced) await channel.SendAsync(new[] { Ack }, ct).ConfigureAwait(false);
+                    if (paced)
+                    {
+                        try { await channel.SendAsync(new[] { Ack }, ct).ConfigureAwait(false); }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            await SendCleanEndAsync(channel).ConfigureAwait(false);
+                            throw;
+                        }
+                    }
                     break;
                 case Paced: paced = true; break;
                 case End: return true;
                 // Alive, and anything a newer Holm may send: keep watching.
             }
         }
+    }
+
+    /// <summary>Tell the streamer we closed intentionally so they don't wait to reconnect.</summary>
+    static async Task SendCleanEndAsync(SecureChannel channel)
+    {
+        try
+        {
+            using var bye = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
+            await channel.SendAsync(new[] { End }, bye.Token).ConfigureAwait(false);
+        }
+        catch { }
     }
 
     /// <summary>The viewer's "not now", so the streamer stops waiting.</summary>
@@ -148,7 +163,7 @@ public sealed class StreamHost : IAsyncDisposable
     }
 
     readonly List<Viewer> _viewers = new();
-    readonly HashSet<Task> _sends = new();
+    readonly HashSet<Task> _inFlight = new();
     readonly object _lock = new();
     readonly CancellationTokenSource _stop = new();
     bool _ended;
@@ -174,9 +189,8 @@ public sealed class StreamHost : IAsyncDisposable
             if (_ended) { channel.Dispose(); return; }
             if (paced) viewer.Busy = 1; // until it has been asked for receipts
             _viewers.Add(viewer);
-            // Start under the same lock as Publish/Dispose so its first send is tracked before teardown can snapshot.
-            if (paced) _ = PaceAsync(viewer);
         }
+        if (paced) _ = PaceAsync(viewer);
         ViewersChanged?.Invoke();
     }
 
@@ -219,35 +233,41 @@ public sealed class StreamHost : IAsyncDisposable
     {
         int hash = Hash(jpeg);
         byte[]? frame = null;
-        var now = DateTime.UtcNow;
+        Viewer[] viewers;
         lock (_lock)
         {
             if (_ended) return;
-            foreach (var viewer in _viewers.ToArray())
+            viewers = _viewers.ToArray();
+        }
+        var now = DateTime.UtcNow;
+        foreach (var viewer in viewers)
+        {
+            if (Volatile.Read(ref viewer.Busy) != 0)
             {
-                if (Volatile.Read(ref viewer.Busy) != 0)
-                {
-                    continue; // still on the last one
-                }
-                bool same = hash == viewer.LastHash;
-                if (same && now - viewer.LastSent < StreamProtocol.AliveEvery) continue;
-                if (Interlocked.CompareExchange(ref viewer.Busy, 1, 0) != 0) continue;
-                viewer.LastHash = hash;
-                viewer.LastSent = now;
-                TrackSend(SendAsync(viewer, same ? new[] { StreamProtocol.Alive } : frame ??= StreamProtocol.FrameMessage(jpeg),
-                                   waitForReceipt: !same && viewer.Paced));
+                continue; // still on the last one
             }
+            bool same = hash == viewer.LastHash;
+            if (same && now - viewer.LastSent < StreamProtocol.AliveEvery) continue;
+            if (Interlocked.CompareExchange(ref viewer.Busy, 1, 0) != 0) continue;
+            viewer.LastHash = hash;
+            viewer.LastSent = now;
+            var msg = same ? new[] { StreamProtocol.Alive } : frame ??= StreamProtocol.FrameMessage(jpeg);
+            StartTrackedSend(viewer, msg, waitForReceipt: !same && viewer.Paced);
         }
     }
 
-    void TrackSend(Task send)
+    void StartTrackedSend(Viewer viewer, byte[] message, bool waitForReceipt)
     {
-        _sends.Add(send); // callers hold _lock, so Dispose cannot miss a send it must drain
-        _ = send.ContinueWith(t => { _ = t.Exception; lock (_lock) _sends.Remove(t); }, CancellationToken.None,
-                              TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_lock)
+        {
+            if (_ended) { Interlocked.Exchange(ref viewer.Busy, 0); return; }
+            _inFlight.Add(done.Task);
+        }
+        _ = SendAsync(viewer, message, waitForReceipt, done);
     }
 
-    async Task SendAsync(Viewer viewer, byte[] message, bool waitForReceipt)
+    async Task SendAsync(Viewer viewer, byte[] message, bool waitForReceipt, TaskCompletionSource done)
     {
         try
         {
@@ -261,16 +281,36 @@ public sealed class StreamHost : IAsyncDisposable
         {
             Remove(viewer); // they closed the window or the connection died
         }
+        finally
+        {
+            lock (_lock) _inFlight.Remove(done.Task);
+            done.TrySetResult();
+        }
     }
 
     /// <summary>Asks a paced viewer for receipts, then frees it for the next frame as each one comes.</summary>
     async Task PaceAsync(Viewer viewer)
     {
+        var pacedDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool tracked = false;
         try
         {
-            var send = viewer.Channel.SendAsync(new[] { StreamProtocol.Paced }, _stop.Token);
-            TrackSend(send);
-            await send.ConfigureAwait(false);
+            lock (_lock)
+            {
+                if (_ended) return;
+                _inFlight.Add(pacedDone.Task);
+                tracked = true;
+            }
+            try
+            {
+                await viewer.Channel.SendAsync(new[] { StreamProtocol.Paced }, _stop.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_lock) _inFlight.Remove(pacedDone.Task);
+                pacedDone.TrySetResult();
+                tracked = false;
+            }
             Interlocked.Exchange(ref viewer.Busy, 0);
             while (true)
             {
@@ -287,6 +327,11 @@ public sealed class StreamHost : IAsyncDisposable
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or System.Net.Sockets.SocketException
                                    or InvalidDataException or System.Security.Cryptography.CryptographicException)
         {
+            if (tracked)
+            {
+                lock (_lock) _inFlight.Remove(pacedDone.Task);
+                pacedDone.TrySetResult();
+            }
             Remove(viewer, cleanEnd: false);
         }
     }
@@ -305,20 +350,20 @@ public sealed class StreamHost : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Viewer[] viewers;
-        Task[] sends;
+        Task[] inFlight;
         lock (_lock)
         {
             if (_ended) return;
             _ended = true;
             viewers = _viewers.ToArray();
-            sends = _sends.ToArray();
             _viewers.Clear();
+            inFlight = _inFlight.ToArray();
         }
         _stop.Cancel();
-        if (sends.Length > 0)
+        if (inFlight.Length > 0)
         {
-            try { await Task.WhenAll(sends).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
-            catch { } // a broken stream may ignore cancellation; SecureChannel still keeps End from interleaving bytes
+            try { await Task.WhenAll(inFlight).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch (Exception) { }
         }
         foreach (var viewer in viewers)
         {

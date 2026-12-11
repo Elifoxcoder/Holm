@@ -9,6 +9,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using SkiaSharp;
 using WinNotch;
 
 namespace Holm.App;
@@ -36,7 +37,7 @@ internal sealed class StreamViewerWindow : Window
 
     public StreamViewerWindow(string friend, (string Text, IBrush Fill) face)
     {
-        Title = $"{friend}'s screen";
+        Title = L10n.Format("{0}'s screen", friend);
         Width = 1100;
         Height = 700;
         MinWidth = 420;
@@ -55,16 +56,15 @@ internal sealed class StreamViewerWindow : Window
         who.Children.Add(new Border
         {
             Background = HubTheme.Red, CornerRadius = new CornerRadius(4), Padding = new Thickness(6, 1, 6, 2), VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock { Text = "LIVE", FontSize = 11, FontWeight = FontWeight.Bold },
+            Child = new TextBlock { Text = L10n.T("LIVE"), FontSize = 11, FontWeight = FontWeight.Bold },
         });
         _rate = new TextBlock { Foreground = HubTheme.Faint, FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
         who.Children.Add(_rate);
         bar.Children.Add(who);
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 6, 0) };
-        // The glyphs were empty (also in Holm), so the bar showed no buttons at all; the label says what each does.
-        buttons.Children.Add(BarButton("", "Full screen", "Full screen (double-click)", ToggleFullScreen));
-        buttons.Children.Add(BarButton("", "Stop watching", "Stop watching (Esc)", Close));
+        buttons.Children.Add(BarButton("\uE740", L10n.T("Full screen"), L10n.T("Full screen (double-click)"), ToggleFullScreen));
+        buttons.Children.Add(BarButton("\uE711", L10n.T("Stop watching"), L10n.T("Stop watching (Esc)"), Close));
         Grid.SetColumn(buttons, 2);
         bar.Children.Add(buttons);
         // The bar moves the window, as a title bar does.
@@ -77,7 +77,7 @@ internal sealed class StreamViewerWindow : Window
 
         _state = new TextBlock
         {
-            Text = $"Connecting to {friend}…", Foreground = HubTheme.Dim, FontSize = 15,
+            Text = L10n.Format("Connecting to {0}…", friend), Foreground = HubTheme.Dim, FontSize = 15,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         };
         RenderOptions.SetBitmapInterpolationMode(_picture, BitmapInterpolationMode.HighQuality);
@@ -105,18 +105,24 @@ internal sealed class StreamViewerWindow : Window
         };
     }
 
+    static readonly IBrush BarButtonHover = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)).ToImmutable();
+
     static Border BarButton(string glyph, string label, string tip, Action click)
     {
-        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-        content.Children.Add(HubTheme.Glyph(glyph, 12));
-        content.Children.Add(new TextBlock { Text = label, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        content.Children.Add(HubTheme.Glyph(glyph, 12, Brushes.White));
+        content.Children.Add(new TextBlock { Text = label, FontSize = 12, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center });
         var button = new Border
         {
             Height = 30, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Cursor = new Cursor(StandardCursorType.Hand),
             Child = content, Margin = new Thickness(2, 0, 0, 0),
         };
         ToolTip.SetTip(button, tip);
-        button.PointerEntered += (_, _) => button.Background = HubTheme.Card;
+        button.PointerEntered += (_, _) => button.Background = BarButtonHover;
         button.PointerExited += (_, _) => button.Background = Brushes.Transparent;
         button.PointerPressed += (_, e) => e.Handled = true; // not a drag of the bar
         button.PointerReleased += (_, e) => { e.Handled = true; click(); };
@@ -131,8 +137,8 @@ internal sealed class StreamViewerWindow : Window
         if (Interlocked.CompareExchange(ref _decoding, 1, 0) != 0) return;
         try
         {
-            var frame = ImageSecurity.StreamFrame(jpeg);
-            if (frame == null || frame.PixelSize.Width > MaxSide || frame.PixelSize.Height > MaxSide) { frame?.Dispose(); return; }
+            var frame = SafeBitmap.SafeBitmapDecode(jpeg, MaxSide);
+            if (frame == null) return;
             Dispatcher.UIThread.Post(() =>
             {
                 if (_closed.IsCancellationRequested) { frame.Dispose(); return; }
@@ -152,7 +158,7 @@ internal sealed class StreamViewerWindow : Window
                 }
             });
         }
-        catch (Exception ex) when (ex is NotSupportedException or ArgumentException or IOException or InvalidOperationException or NullReferenceException)
+        catch (Exception ex) when (ex is OutOfMemoryException or NotSupportedException or ArgumentException or IOException or InvalidOperationException or NullReferenceException)
         {
             Diag.Log("Stream frame unreadable: " + ex.Message);
         }
@@ -165,7 +171,7 @@ internal sealed class StreamViewerWindow : Window
         _state.Text = why;
         _state.IsVisible = true;
         _picture.Opacity = 0.45;
-        _rate.Text = "Reconnecting…";
+        _rate.Text = L10n.T("Reconnecting…");
     });
 
     /// <summary>The stream ended: say so over the last picture.</summary>
@@ -185,7 +191,7 @@ internal sealed class StreamBadge : Window
 
     public StreamBadge(Action stop)
     {
-        Title = "HolyNotch LIVE";
+        Title = L10n.T("HolyNotch LIVE");
         WindowDecorations = WindowDecorations.None;
         TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
         Background = Brushes.Transparent;
@@ -206,7 +212,7 @@ internal sealed class StreamBadge : Window
         var stopButton = new Border
         {
             Background = HubTheme.Selected, CornerRadius = new CornerRadius(10), Padding = new Thickness(10, 2, 10, 3), Cursor = new Cursor(StandardCursorType.Hand),
-            Child = new TextBlock { Text = "Stop", FontSize = 12, FontWeight = FontWeight.SemiBold },
+            Child = new TextBlock { Text = L10n.T("Stop"), FontSize = 12, FontWeight = FontWeight.SemiBold },
         };
         stopButton.PointerReleased += (_, _) => stop();
         row.Children.Add(stopButton);
@@ -218,14 +224,55 @@ internal sealed class StreamBadge : Window
         };
     }
 
-    public void ShowViewers(IReadOnlyList<string> names)
+    public void ShowViewers(IReadOnlyList<string> names, bool reconnecting = false)
     {
         _who.Text = names.Count switch
         {
-            0 => "Waiting for viewers…",
-            1 => $"{names[0]} is watching",
-            _ => $"{names.Count} watching",
+            0 => reconnecting ? L10n.T("Reconnecting…") : L10n.T("Waiting for viewers…"),
+            1 => L10n.Format("{0} is watching", names[0]),
+            _ => L10n.Format("{0} watching", names.Count),
         };
-        ToolTip.SetTip(this, string.Join(", ", names));
+        ToolTip.SetTip(this, names.Count > 0 ? string.Join(", ", names) : _who.Text);
+    }
+}
+
+/// <summary>
+/// Bounded bitmap decoding: checks encoded image dimensions via <see cref="SKCodec"/> before allocating pixel buffers,
+/// rejecting pixel bombs and handling <see cref="OutOfMemoryException"/> safely.
+/// </summary>
+internal static class SafeBitmap
+{
+    /// <summary>Allows full 8K (7680×4320 = 33.18 MP) while capping RGBA allocation around ~134 MB.</summary>
+    public const long DefaultMaxPixels = 33_554_432;
+
+    public static Bitmap? SafeBitmapDecode(byte[] bytes, int maxSide, long maxPixels = DefaultMaxPixels)
+    {
+        if (bytes == null || bytes.Length == 0 || maxSide <= 0 || maxPixels <= 0) return null;
+        try
+        {
+            using (var header = new MemoryStream(bytes, writable: false))
+            using (var codec = SKCodec.Create(header))
+            {
+                if (codec == null) return null;
+                var info = codec.Info;
+                if (info.Width <= 0 || info.Height <= 0 || info.Width > maxSide || info.Height > maxSide) return null;
+                if ((long)info.Width * info.Height > maxPixels) return null;
+            }
+            using var ms = new MemoryStream(bytes, writable: false);
+            var bitmap = new Bitmap(ms);
+            if (bitmap.PixelSize.Width <= 0 || bitmap.PixelSize.Height <= 0
+                || bitmap.PixelSize.Width > maxSide || bitmap.PixelSize.Height > maxSide
+                || (long)bitmap.PixelSize.Width * bitmap.PixelSize.Height > maxPixels)
+            {
+                bitmap.Dispose();
+                return null;
+            }
+            return bitmap;
+        }
+        catch (Exception ex) when (ex is OutOfMemoryException or NotSupportedException or ArgumentException or IOException or InvalidOperationException or NullReferenceException)
+        {
+            Diag.Log("Image decode rejected: " + ex.GetType().Name + ": " + ex.Message);
+            return null;
+        }
     }
 }

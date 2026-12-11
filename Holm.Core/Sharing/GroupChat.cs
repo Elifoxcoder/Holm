@@ -1,15 +1,20 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace WinNotch.Sharing;
 
-/// <summary>One member of a group chat (enough to send sealed notes to their inbox).</summary>
+// Group chats: up to 16 friends in one conversation, without a server of our own. A group message is a sealed friend
+// note like any chat message, posted to the inbox of each member, so it is end-to-end encrypted pair by pair (ECDH
+// P-256 + AES-256-GCM, see FriendNotes) and a member's Holm proves who sent it. The member list travels in
+// "group-invite" notes; anyone in the group may add friends of theirs, nobody can take someone else out (a member
+// leaves on their own), so the lists of all members only ever grow towards the same set.
+
+/// <summary>One member of a group chat: enough to seal a note for them and leave it in their inbox.</summary>
 public sealed class GroupMember
 {
     public string Key { get; set; } = "";
@@ -19,10 +24,25 @@ public sealed class GroupMember
 
     public Friend ToFriend() => new() { Key = Key, Name = Name, Topic = Topic, Server = Server };
 
-    public static GroupMember FromFriend(Friend f) => new() { Key = f.Key, Name = f.Name, Topic = f.Topic, Server = f.Server };
+    public static GroupMember FromFriend(Friend friend) => new() { Key = friend.Key, Name = friend.Name, Topic = friend.Topic, Server = friend.Server };
+
+    /// <summary>Whether this member has a valid P-256 public key, inbox topic and safe public server URL.</summary>
+    public bool IsValid()
+    {
+        if (string.IsNullOrWhiteSpace(Key) || Key.Length > 200 || string.IsNullOrWhiteSpace(Topic) || !GroupInvite.IsValidTopic(Topic))
+            return false;
+        try { if (!SecurityGuards.IsP256Spki(FriendIdentity.FromBase64Url(Key))) return false; }
+        catch (FormatException) { return false; }
+        if (Server != null)
+        {
+            string normalized = FriendIdentity.NormalizeServer(Server);
+            if (normalized.Length > 200 || !SecurityGuards.IsSafePublicHttpsUri(normalized, allowLoopbackWhenTesting: true)) return false;
+        }
+        return true;
+    }
 }
 
-/// <summary>An end-to-end encrypted group chat shared among friends.</summary>
+/// <summary>A group chat, as this PC knows it. Kept with the chat history (chats.json).</summary>
 public sealed class ChatGroup
 {
     public const int MaxName = 40;
@@ -30,208 +50,44 @@ public sealed class ChatGroup
 
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
+    /// <summary>The colour of the group's picture, "#RRGGBB"; null for the one its name gives.</summary>
     public string? Color { get; set; }
-    /// <summary>32-byte symmetric AES-256 group key, base64url encoded.</summary>
-    public string Key { get; set; } = "";
-    public int KeyEpoch { get; set; } = 1;
-    public string CreatorKey { get; set; } = "";
+    /// <summary>Goes up with every change a member sends around; a name or colour from an older one is ignored.</summary>
+    public int Version { get; set; } = 1;
     public List<GroupMember> Members { get; set; } = new();
+    /// <summary>Members who left: an older member list from someone who missed it doesn't bring them back.</summary>
+    public List<string> Gone { get; set; } = new();
     public long Created { get; set; }
 
+    public bool Has(string key) => Members.Any(m => m.Key == key);
+
+    public GroupMember? Member(string key) => Members.FirstOrDefault(m => m.Key == key);
+
     public static string? CleanName(string? name) => FriendProfile.CleanText(name, MaxName);
+
+    public static string NewId() => Guid.NewGuid().ToString("N");
+
+    public static bool IsId(string? id) => Guid.TryParseExact(id, "N", out _);
 }
+
+/// <summary>One "group-invite" note's worth of a group: its name and a share of its members.</summary>
+public sealed record GroupInvitePart(string Id, string Name, string? Color, int Version, int Index, int Count, IReadOnlyList<GroupMember> Members);
 
 /// <summary>
-/// End-to-end encryption helpers for 1:1 chats (safety numbers), group chats (HKDF-SHA256 + AES-256-GCM per message),
-/// and encrypted local chat storage at rest.
+/// The member list as it travels: a P-256 key alone is 122 characters, so 16 members don't fit one 4 KB note. The list
+/// goes in as few parts as it takes, each a note of its own, and the receiver puts them together.
 /// </summary>
-public static class ChatCrypto
+public static class GroupInvite
 {
-    const int NonceSize = 12, TagSize = 16, KeySize = 32;
-    public const string GroupCipherPrefix = "e2e1:";
-    public const string StorageHeader = "HNC1\n";
-
-    /// <summary>Generates a fresh random 256-bit group key (base64url).</summary>
-    public static string NewGroupKey() => FriendIdentity.Base64Url(RandomNumberGenerator.GetBytes(KeySize));
-
-    public static bool TryDecodeGroupKey(string? base64Url, out byte[] key)
-    {
-        key = Array.Empty<byte>();
-        if (string.IsNullOrWhiteSpace(base64Url) || base64Url.Length > 64) return false;
-        try
-        {
-            byte[] raw = FriendIdentity.FromBase64Url(base64Url);
-            if (raw.Length != KeySize) return false;
-            key = raw;
-            return true;
-        }
-        catch (FormatException) { return false; }
-    }
-
-    /// <summary>Derives a 32-byte per-message AES-256-GCM key from the group key and message id.</summary>
-    static byte[] DeriveGroupMessageKey(byte[] groupKey, string groupId, string messageId)
-    {
-        byte[] salt = Encoding.UTF8.GetBytes(messageId);
-        byte[] info = Encoding.UTF8.GetBytes("HolyNotch-GroupChat-v1|" + groupId);
-        return HKDF.DeriveKey(HashAlgorithmName.SHA256, groupKey, KeySize, salt, info);
-    }
-
-    /// <summary>Encrypts a group chat message with AES-256-GCM, authenticating groupId, senderKey, and messageId.</summary>
-    public static string EncryptGroupMessage(byte[] groupKey, string groupId, string senderKey, string messageId, string plaintext)
-    {
-        if (groupKey.Length != KeySize) throw new ArgumentException("Group key must be 32 bytes.", nameof(groupKey));
-        byte[] msgKey = DeriveGroupMessageKey(groupKey, groupId, messageId);
-        byte[] plain = Encoding.UTF8.GetBytes(plaintext);
-        byte[] aad = Encoding.UTF8.GetBytes($"{groupId}|{senderKey}|{messageId}");
-        var box = new byte[NonceSize + TagSize + plain.Length];
-        RandomNumberGenerator.Fill(box.AsSpan(0, NonceSize));
-        try
-        {
-            using var aes = new AesGcm(msgKey, TagSize);
-            aes.Encrypt(box.AsSpan(0, NonceSize), plain, box.AsSpan(NonceSize + TagSize), box.AsSpan(NonceSize, TagSize), aad);
-            return GroupCipherPrefix + FriendIdentity.Base64Url(box);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(msgKey);
-            CryptographicOperations.ZeroMemory(plain);
-        }
-    }
-
-    /// <summary>Decrypts a group chat message; returns null if tampered, wrong key, or malformed.</summary>
-    public static string? DecryptGroupMessage(byte[] groupKey, string groupId, string senderKey, string messageId, string payload)
-    {
-        if (groupKey.Length != KeySize || !payload.StartsWith(GroupCipherPrefix, StringComparison.Ordinal)) return null;
-        byte[] msgKey = DeriveGroupMessageKey(groupKey, groupId, messageId);
-        try
-        {
-            byte[] box = FriendIdentity.FromBase64Url(payload[GroupCipherPrefix.Length..]);
-            if (box.Length < NonceSize + TagSize) return null;
-            var plain = new byte[box.Length - NonceSize - TagSize];
-            byte[] aad = Encoding.UTF8.GetBytes($"{groupId}|{senderKey}|{messageId}");
-            using var aes = new AesGcm(msgKey, TagSize);
-            aes.Decrypt(box.AsSpan(0, NonceSize), box.AsSpan(NonceSize + TagSize), box.AsSpan(NonceSize, TagSize), plain, aad);
-            return Encoding.UTF8.GetString(plain);
-        }
-        catch (Exception ex) when (ex is CryptographicException or FormatException or ArgumentException)
-        {
-            return null;
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(msgKey);
-        }
-    }
-
     /// <summary>
-    /// Deterministic 60-digit safety number (12 groups of 5 digits) for a 1:1 conversation.
-    /// Both sides compute the exact same number regardless of order.
+    /// The most UTF-8 bytes of one part's JSON: the note carries them as base64 and, sealed, has to stay under the
+    /// inbox server's 4 KB message size, also with the longest sender name.
     /// </summary>
-    public static string SafetyNumber(string keyA, string keyB)
-    {
-        string first = string.CompareOrdinal(keyA, keyB) <= 0 ? keyA : keyB;
-        string second = string.CompareOrdinal(keyA, keyB) <= 0 ? keyB : keyA;
-        byte[] hash1 = SHA256.HashData(Encoding.UTF8.GetBytes($"HolyNotch-E2E-v1|{first}|{second}"));
-        byte[] hash2 = SHA256.HashData(hash1);
-        var groups = new List<string>(12);
-        for (int i = 0; i < 6; i++)
-            groups.Add(FiveDigits(hash1, i * 4));
-        for (int i = 0; i < 6; i++)
-            groups.Add(FiveDigits(hash2, i * 4));
-        return string.Join(" ", groups.Take(6)) + "\n" + string.Join(" ", groups.Skip(6));
-    }
+    public const int MaxPartBytes = 1600;
 
-    /// <summary>Deterministic 30-digit fingerprint (6 groups of 5 digits) for an E2E group key.</summary>
-    public static string GroupFingerprint(byte[] groupKey, string groupId)
-    {
-        using var sha = SHA256.Create();
-        byte[] prefix = Encoding.UTF8.GetBytes($"HolyNotch-GroupFP-v1|{groupId}|");
-        sha.TransformBlock(prefix, 0, prefix.Length, null, 0);
-        sha.TransformFinalBlock(groupKey, 0, groupKey.Length);
-        byte[] hash = sha.Hash!;
-        return string.Join(" ", Enumerable.Range(0, 6).Select(i => FiveDigits(hash, i * 4)));
-    }
+    static readonly Regex TopicPattern = new("^[A-Za-z0-9_-]{1,64}$");
 
-    static string FiveDigits(byte[] hash, int offset)
-    {
-        uint val = (uint)(hash[offset] << 24 | hash[offset + 1] << 16 | hash[offset + 2] << 8 | hash[offset + 3]);
-        return (val % 100_000).ToString("D5", CultureInfo.InvariantCulture);
-    }
-
-    /// <summary>Derives a 32-byte local chat storage encryption key from the user's P-256 identity private key.</summary>
-    public static byte[] DeriveStorageKey(FriendIdentity identity)
-    {
-        byte[] pkcs8 = identity.Key.ExportPkcs8PrivateKey();
-        try
-        {
-            return HKDF.DeriveKey(HashAlgorithmName.SHA256, pkcs8, KeySize,
-                salt: Encoding.UTF8.GetBytes(identity.Topic),
-                info: "HolyNotch-ChatStore-v1"u8.ToArray());
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(pkcs8);
-        }
-    }
-
-    /// <summary>Encrypts local chat JSON with AES-256-GCM for storage on disk.</summary>
-    public static string EncryptStorage(byte[] storageKey, string json)
-    {
-        byte[] plain = Encoding.UTF8.GetBytes(json);
-        var box = new byte[NonceSize + TagSize + plain.Length];
-        RandomNumberGenerator.Fill(box.AsSpan(0, NonceSize));
-        try
-        {
-            using var aes = new AesGcm(storageKey, TagSize);
-            aes.Encrypt(box.AsSpan(0, NonceSize), plain, box.AsSpan(NonceSize + TagSize), box.AsSpan(NonceSize, TagSize),
-                "HolyNotch-ChatStore-v1"u8);
-            return StorageHeader + Convert.ToBase64String(box);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plain);
-        }
-    }
-
-    /// <summary>Decrypts local chat JSON stored with <see cref="EncryptStorage"/>; returns null on failure.</summary>
-    public static string? DecryptStorage(byte[] storageKey, string content)
-    {
-        if (!content.StartsWith(StorageHeader, StringComparison.Ordinal)) return null;
-        try
-        {
-            byte[] box = Convert.FromBase64String(content[StorageHeader.Length..].Trim());
-            if (box.Length < NonceSize + TagSize) return null;
-            var plain = new byte[box.Length - NonceSize - TagSize];
-            using var aes = new AesGcm(storageKey, TagSize);
-            aes.Decrypt(box.AsSpan(0, NonceSize), box.AsSpan(NonceSize + TagSize), box.AsSpan(NonceSize, TagSize), plain,
-                "HolyNotch-ChatStore-v1"u8);
-            return Encoding.UTF8.GetString(plain);
-        }
-        catch (Exception ex) when (ex is CryptographicException or FormatException or ArgumentException)
-        {
-            return null;
-        }
-    }
-}
-
-/// <summary>Wire payload for creating/updating a group via pairwise E2E sealed notes.</summary>
-public sealed class GroupInvitePayload
-{
-    [JsonPropertyName("id")] public string Id { get; set; } = "";
-    [JsonPropertyName("n")] public string Name { get; set; } = "";
-    [JsonPropertyName("c")] public string? Color { get; set; }
-    [JsonPropertyName("k")] public string Key { get; set; } = "";
-    [JsonPropertyName("e")] public int Epoch { get; set; } = 1;
-    [JsonPropertyName("r")] public string Creator { get; set; } = "";
-    [JsonPropertyName("m")] public List<MemberDto> Members { get; set; } = new();
-
-    public sealed class MemberDto
-    {
-        [JsonPropertyName("k")] public string Key { get; set; } = "";
-        [JsonPropertyName("n")] public string Name { get; set; } = "";
-        [JsonPropertyName("t")] public string Topic { get; set; } = "";
-        [JsonPropertyName("s")] public string? Server { get; set; }
-    }
+    internal static bool IsValidTopic(string topic) => TopicPattern.IsMatch(topic);
 
     static readonly JsonSerializerOptions Json = new()
     {
@@ -239,56 +95,186 @@ public sealed class GroupInvitePayload
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    public string Serialize() => JsonSerializer.Serialize(this, Json);
-
-    public static ChatGroup? Parse(string? json)
+    sealed class Dto
     {
-        if (string.IsNullOrWhiteSpace(json)) return null;
+        [JsonPropertyName("id")] public string? Id { get; set; }
+        [JsonPropertyName("n")] public string? Name { get; set; }
+        [JsonPropertyName("c")] public string? Color { get; set; }
+        [JsonPropertyName("v")] public int Version { get; set; }
+        [JsonPropertyName("p")] public int Index { get; set; }
+        [JsonPropertyName("q")] public int Count { get; set; }
+        [JsonPropertyName("m")] public List<MemberDto>? Members { get; set; }
+    }
+
+    sealed class MemberDto
+    {
+        [JsonPropertyName("k")] public string? Key { get; set; }
+        [JsonPropertyName("n")] public string? Name { get; set; }
+        [JsonPropertyName("t")] public string? Topic { get; set; }
+        [JsonPropertyName("s")] public string? Server { get; set; }
+    }
+
+    /// <summary>The group's member list in parts of at most <see cref="MaxPartBytes"/>, each one note's text.</summary>
+    public static List<string> Parts(ChatGroup group)
+    {
+        var shares = new List<List<MemberDto>>();
+        var share = new List<MemberDto>();
+        foreach (var member in group.Members)
+        {
+            var dto = new MemberDto { Key = member.Key, Name = Fit(member.Name, 120), Topic = member.Topic, Server = member.Server };
+            share.Add(dto);
+            if (share.Count > 1 && Size(group, share) > MaxPartBytes)
+            {
+                share.RemoveAt(share.Count - 1);
+                shares.Add(share);
+                share = new List<MemberDto> { dto };
+            }
+        }
+        if (share.Count > 0) shares.Add(share);
+        return shares.Select((members, i) => JsonSerializer.Serialize(DtoOf(group, members, i, shares.Count), Json)).ToList();
+    }
+
+    static Dto DtoOf(ChatGroup group, List<MemberDto> members, int index, int count) => new()
+    {
+        Id = group.Id, Name = Fit(group.Name, 160), Color = group.Color, Version = group.Version, Index = index, Count = count, Members = members,
+    };
+
+    /// <summary>The text cut between whole characters to at most this many bytes of UTF-8 (40 emoji families are 720).</summary>
+    internal static string Fit(string text, int maxBytes)
+    {
+        if (Encoding.UTF8.GetByteCount(text) <= maxBytes) return text;
+        var fitted = new StringBuilder();
+        int bytes = 0;
+        var elements = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        while (elements.MoveNext())
+        {
+            string element = elements.GetTextElement();
+            int size = Encoding.UTF8.GetByteCount(element);
+            if (bytes + size > maxBytes) break;
+            bytes += size;
+            fitted.Append(element);
+        }
+        return fitted.ToString();
+    }
+
+    static int Size(ChatGroup group, List<MemberDto> members)
+        => Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(DtoOf(group, members, ChatGroup.MaxMembers, ChatGroup.MaxMembers), Json));
+
+    /// <summary>One part as a note brought it, checked; null if anything in it is wrong.</summary>
+    public static GroupInvitePart? ParsePart(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || Encoding.UTF8.GetByteCount(json) > MaxPartBytes) return null;
         try
         {
-            var dto = JsonSerializer.Deserialize<GroupInvitePayload>(json, Json);
-            if (dto == null || !Guid.TryParseExact(dto.Id, "N", out _)) return null;
-            if (ChatGroup.CleanName(dto.Name) is not { } cleanName) return null;
-            if (!ChatCrypto.TryDecodeGroupKey(dto.Key, out _)) return null;
-            if (dto.Members == null || dto.Members.Count is < 2 or > ChatGroup.MaxMembers) return null;
+            var dto = JsonSerializer.Deserialize<Dto>(json, Json);
+            if (dto == null || !ChatGroup.IsId(dto.Id) || ChatGroup.CleanName(dto.Name) is not { } name) return null;
+            if (dto.Count is < 1 or > ChatGroup.MaxMembers || dto.Index < 0 || dto.Index >= dto.Count || dto.Version < 1) return null;
+            if (dto.Members is not { Count: > 0 and <= ChatGroup.MaxMembers }) return null;
             var members = new List<GroupMember>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var m in dto.Members)
             {
-                var card = new Friend { Key = m.Key, Name = m.Name, Topic = m.Topic, Server = m.Server };
-                if (!FriendIdentity.IsValidFriend(card) || !seen.Add(card.Key)) continue;
-                members.Add(new GroupMember
-                {
-                    Key = card.Key,
-                    Name = FriendProfile.CleanText(card.Name, FriendProfile.MaxName) ?? "Member",
-                    Topic = card.Topic,
-                    Server = card.Server,
-                });
+                if (CleanMember(m) is not { } member) return null;
+                if (members.All(x => x.Key != member.Key)) members.Add(member);
             }
-            if (members.Count < 2) return null;
-            return new ChatGroup
-            {
-                Id = dto.Id,
-                Name = cleanName,
-                Color = FriendProfile.CleanColor(dto.Color),
-                Key = dto.Key,
-                KeyEpoch = Math.Max(1, dto.Epoch),
-                CreatorKey = dto.Creator,
-                Members = members,
-                Created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            };
+            return new GroupInvitePart(dto.Id!, name, FriendProfile.CleanColor(dto.Color), dto.Version, dto.Index, dto.Count, members);
         }
         catch (JsonException) { return null; }
     }
 
-    public static GroupInvitePayload FromGroup(ChatGroup group) => new()
+    static GroupMember? CleanMember(MemberDto? m)
     {
-        Id = group.Id,
-        Name = group.Name,
-        Color = group.Color,
-        Key = group.Key,
-        Epoch = group.KeyEpoch,
-        Creator = group.CreatorKey,
-        Members = group.Members.Select(m => new MemberDto { Key = m.Key, Name = m.Name, Topic = m.Topic, Server = m.Server }).ToList(),
-    };
+        if (m?.Key == null || m.Topic == null || !TopicPattern.IsMatch(m.Topic) || m.Key.Length > 200) return null;
+        try { if (!SecurityGuards.IsP256Spki(FriendIdentity.FromBase64Url(m.Key))) return null; }
+        catch (FormatException) { return null; }
+        string? server = m.Server == null ? null : FriendIdentity.NormalizeServer(m.Server);
+        if (server != null && (server.Length > 200 || !SecurityGuards.IsSafePublicHttpsUri(server, allowLoopbackWhenTesting: true))) return null;
+        return new GroupMember { Key = m.Key, Name = FriendProfile.CleanText(m.Name, FriendProfile.MaxName) ?? "Friend", Topic = m.Topic, Server = server };
+    }
+}
+
+/// <summary>
+/// Puts the parts of member lists together, by sender, group and version; a list whose parts don't all come within a
+/// few minutes is dropped. UI thread only.
+/// </summary>
+public sealed class GroupInviteAssembler
+{
+    static readonly TimeSpan Patience = TimeSpan.FromMinutes(10);
+    const int MaxPending = 32;
+    readonly Dictionary<string, (GroupInvitePart?[] Parts, DateTime Since)> _pending = new(StringComparer.Ordinal);
+
+    /// <summary>The whole group once its last part came (at once for a list of one part); null until then.</summary>
+    public ChatGroup? Add(string senderKey, GroupInvitePart part, DateTime now)
+    {
+        foreach (string old in _pending.Where(p => now - p.Value.Since > Patience).Select(p => p.Key).ToList()) _pending.Remove(old);
+        string key = $"{senderKey}|{part.Id}|{part.Version}";
+        if (!_pending.TryGetValue(key, out var entry) || entry.Parts.Length != part.Count)
+        {
+            if (_pending.Count >= MaxPending) _pending.Remove(_pending.OrderBy(p => p.Value.Since).First().Key);
+            entry = (new GroupInvitePart?[part.Count], now);
+        }
+        entry.Parts[part.Index] = part;
+        if (entry.Parts.Any(p => p == null))
+        {
+            _pending[key] = entry;
+            return null;
+        }
+        _pending.Remove(key);
+        var members = new List<GroupMember>();
+        foreach (var member in entry.Parts.SelectMany(p => p!.Members))
+            if (members.All(m => m.Key != member.Key) && members.Count < ChatGroup.MaxMembers) members.Add(member);
+        if (members.Count < 2) return null;
+        var first = entry.Parts[0]!;
+        return new ChatGroup { Id = first.Id, Name = first.Name, Color = first.Color, Version = first.Version, Members = members };
+    }
+}
+
+/// <summary>Who may change a group, and how a member list that came in goes together with the one we have.</summary>
+public static class GroupRules
+{
+    /// <summary>
+    /// The group as it should be kept after a member list came from <paramref name="senderKey"/>; null to ignore it.
+    /// A new group needs a friend (or another PC of ours) who is in it with us; an update needs a member. An update only
+    /// adds members, never removes one, and a new name or colour needs a newer version.
+    /// </summary>
+    public static ChatGroup? Merge(ChatGroup? existing, ChatGroup incoming, string senderKey, string myKey, bool senderIsFriend, bool left, long now)
+    {
+        if (!incoming.Has(myKey) || !incoming.Has(senderKey) || left) return null;
+        if (existing == null)
+        {
+            if (senderKey != myKey && !senderIsFriend) return null;
+            return new ChatGroup
+            {
+                Id = incoming.Id,
+                Name = incoming.Name,
+                Color = incoming.Color,
+                Version = incoming.Version,
+                Members = incoming.Members.Take(ChatGroup.MaxMembers).ToList(),
+                Gone = new List<string>(),
+                Created = now,
+            };
+        }
+        if (senderKey != myKey && !existing.Has(senderKey)) return null;
+        var added = incoming.Members.Where(m => !existing.Has(m.Key) && !existing.Gone.Contains(m.Key)).ToList();
+        bool newer = incoming.Version > existing.Version;
+        int room = ChatGroup.MaxMembers - existing.Members.Count;
+        if (!newer && (added.Count == 0 || room <= 0)) return null;
+        return new ChatGroup
+        {
+            Id = existing.Id,
+            Name = newer ? incoming.Name : existing.Name,
+            Color = newer ? incoming.Color : existing.Color,
+            Version = Math.Max(existing.Version, incoming.Version),
+            Members = existing.Members.Concat(added.Take(Math.Max(0, room))).ToList(),
+            Gone = existing.Gone.ToList(),
+            Created = existing.Created,
+        };
+    }
+
+    /// <summary>A member left: they go from the list, and an older list doesn't bring them back. False if they weren't in it.</summary>
+    public static bool Leave(ChatGroup group, string memberKey)
+    {
+        if (group.Members.RemoveAll(m => m.Key == memberKey) == 0) return false;
+        if (!group.Gone.Contains(memberKey)) group.Gone.Add(memberKey);
+        return true;
+    }
 }

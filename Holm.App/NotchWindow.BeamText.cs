@@ -25,8 +25,7 @@ namespace Holm.App;
 /// </summary>
 public sealed partial class NotchWindow
 {
-    static readonly string TextInbox = PrivateStorage.TempFolder("Text") + Path.DirectorySeparatorChar;
-    static string BeamTempFolder => PrivateStorage.TempFolder("Beam");
+    static string TextInbox => SecurityGuards.GetPrivateTempDirectory("Text").TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
     const string LaterGlyph = ""; // a clock
     string? _pickText; // the text file the share view was opened for
     readonly DispatcherTimer _laterTick = new(), _laterSoon = new() { Interval = TimeSpan.FromSeconds(30) };
@@ -41,11 +40,11 @@ public sealed partial class NotchWindow
         {
             if (await PrivacyOfClipboardAsync(clipboard) != ClipPrivacy.Keep)
             {
-                ShowPeek(null, "That's private (a password?) – not beamed", "", null);
+                ShowPeek(null, L10n.T("That's private (a password?) – not beamed"), "", null);
                 return;
             }
             string? text = await clipboard.TryGetTextAsync();
-            if (string.IsNullOrWhiteSpace(text)) { ShowPeek(null, "Copy some text first", "", null); return; }
+            if (string.IsNullOrWhiteSpace(text)) { ShowPeek(null, L10n.T("Copy some text first"), "", null); return; }
             BeamText(text);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { Diag.Log("Beam text: " + ex.GetType().Name); }
@@ -56,13 +55,16 @@ public sealed partial class NotchWindow
         if (!_settings.Beam || _busy || _sharing) return;
         if (Encoding.UTF8.GetByteCount(text) > FileTransfer.MaxTextBytes)
         {
-            ShowPeek(null, "That text is too long to beam", "Send it as a file", Dim);
+            ShowPeek(null, L10n.T("That text is too long to beam"), L10n.T("Send it as a file"), Dim);
             return;
         }
         string path;
         try
         {
-            path = PrivateStorage.WriteNewText(BeamTempFolder, "Beamed text", text);
+            string beamTemp = SecurityGuards.GetPrivateTempDirectory("Beam");
+            using var stream = SecurityGuards.CreatePrivateTempFile(beamTemp, ".txt", out path, prefix: "beam-");
+            byte[] utf8 = new UTF8Encoding(false).GetBytes(text);
+            stream.Write(utf8, 0, utf8.Length);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -85,17 +87,23 @@ public sealed partial class NotchWindow
             return;
         }
         try { await SendFilesAsync(target, new() { path }, text: true); }
-        finally { FolderPack.Forget(new[] { path }, BeamTempFolder); }
+        finally { ForgetBeamTemp(path); }
     }
 
     void ForgetPickedText()
     {
         if (_pickText is not { } path) return;
         _pickText = null;
-        FolderPack.Forget(new[] { path }, BeamTempFolder);
+        ForgetBeamTemp(path);
     }
 
-    /// <summary>A text arrived: onto the clipboard it goes, and the file is gone. Busy clipboard: it stays in Downloads.</summary>
+    static void ForgetBeamTemp(string path)
+    {
+        FolderPack.Forget(new[] { path }, SecurityGuards.GetPrivateTempDirectory("Beam"));
+        FolderPack.Forget(new[] { path }, FolderPack.TempFolder);
+    }
+
+    /// <summary>A text arrived: onto the clipboard it goes, and the file is gone. Busy clipboard: it stays in Downloads as .txt.</summary>
     async Task TakeBeamedTextAsync(string path, string sender)
     {
         if (!SendLater.IsHolmsOwn(path, TextInbox)) return;
@@ -108,24 +116,46 @@ public sealed partial class NotchWindow
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Diag.Log("Beamed text: " + ex.GetType().Name);
-            EndTask("", RedBrush, "Couldn't read the text", "From " + sender);
+            EndTask("", RedBrush, L10n.T("Couldn't read the text"), L10n.T("From ") + sender);
             return;
         }
         _lastSyncedClip = text;
         if (await TrySetClipboardAsync(text))
         {
             try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            EndTask("", GreenBrush, $"Text from {sender} copied", $"{Path.GetFileName(path)} · Paste it with Ctrl+V");
+            EndTask("", GreenBrush, L10n.Format("Text from {0} copied", sender), "Paste it with Ctrl+V");
             return;
         }
-        // The clipboard is busy: keep it where they'd look for a file, always as .txt even if an older peer named
-        // its text payload like a program.
-        string kept = FileTransfer.UniquePath(_shell.DownloadsFolder(), FileTransfer.TextFileName(Path.GetFileName(path)));
-        try { File.Move(path, kept, overwrite: false); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { kept = path; }
-        EndTask("", GreenBrush, $"Saved {Path.GetFileName(kept)}",
-                $"{Path.GetFileName(kept)} · Text from {sender} · clipboard was busy · in Downloads",
-                ("Open", () => { HideTask(); OpenReceivedFile(kept); }),
-                ("Show", () => { HideTask(); _shell.Reveal(kept); }));
+        // The clipboard is busy: keep it where they'd look for a file, always forced to .txt.
+        string rawStem = Path.GetFileNameWithoutExtension(FileTransfer.SafeFileName(Path.GetFileName(path)));
+        if (string.IsNullOrWhiteSpace(rawStem)) rawStem = L10n.T("Beamed text");
+        string txtName = FileTransfer.SafeFileName(rawStem + ".txt");
+        string downloads = _shell.DownloadsFolder();
+        string kept;
+        try
+        {
+            Directory.CreateDirectory(downloads);
+            kept = FileTransfer.UniquePath(downloads, txtName);
+            File.Move(path, kept, overwrite: false);
+            FileTransfer.MarkFromInternet(kept);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            kept = path;
+        }
+        string keptName = Path.GetFileName(kept);
+        string subtitle = L10n.Format("From {0} (clipboard busy) · in Downloads", sender);
+        if (SecurityGuards.IsDangerousOpenExtension(kept))
+        {
+            EndTask("", GreenBrush, L10n.Format("Saved {0}", keptName), subtitle,
+                    (L10n.T("Show"), () => { HideTask(); Try(() => _shell.Reveal(kept)); }));
+        }
+        else
+        {
+            EndTask("", GreenBrush, L10n.Format("Saved {0}", keptName), subtitle,
+                    (L10n.T("Open"), () => { HideTask(); Try(() => _shell.Open(kept)); }),
+                    (L10n.T("Show"), () => { HideTask(); Try(() => _shell.Reveal(kept)); }));
+        }
     }
 
     /// <summary>Beam text › Beam copied text…, and whether beamed text goes to the clipboard.</summary>
@@ -133,10 +163,10 @@ public sealed partial class NotchWindow
     {
         menu.Items.Clear();
         menu.IsEnabled = _settings.Beam;
-        var beam = new MenuItem { Header = "Beam copied text…", IsEnabled = _settings.BeamText };
+        var beam = new MenuItem { Header = L10n.T("Beam copied text…"), IsEnabled = _settings.BeamText };
         beam.Click += (_, _) => _ = BeamCopiedTextAsync();
         menu.Items.Add(beam);
-        var receive = new MenuItem { Header = "Beamed text goes to the clipboard", ToggleType = MenuItemToggleType.CheckBox, IsChecked = _settings.BeamText };
+        var receive = new MenuItem { Header = L10n.T("Beamed text goes to the clipboard"), ToggleType = MenuItemToggleType.CheckBox, IsChecked = _settings.BeamText };
         receive.Click += (_, _) => { _settings.BeamText = !_settings.BeamText; _settings.Save(); };
         menu.Items.Add(receive);
     }
@@ -152,6 +182,12 @@ public sealed partial class NotchWindow
 
     void StartSendLater()
     {
+        try
+        {
+            // Versions before this one kept the queue's files in a temp folder: bring them along.
+            if (SendLater.MigrateLegacyPaths(_settings.SendQueue)) _settings.Save();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Diag.Log("Send later: migrate " + ex.GetType().Name); }
         ForgetOrphanedLater();
         ShowLaterRows();
         PlanLaterLook();
@@ -164,15 +200,16 @@ public sealed partial class NotchWindow
     {
         var send = new QueuedSend { FriendKey = friend.Key, FriendName = friend.Name, Text = text, QueuedUtc = DateTime.UtcNow, AskedUtc = DateTime.UtcNow };
         string own = Path.Combine(SendLater.Folder, send.Id);
+        string beamTemp = SecurityGuards.GetPrivateTempDirectory("Beam");
         foreach (var path in paths)
         {
-            if (!SendLater.IsHolmsOwn(path, PrivateStorage.TempRootPath) && !SendLater.IsHolmsOwn(path, FolderPack.TempFolder)) { send.Paths.Add(path); continue; }
+            if (!SendLater.IsHolmsOwn(path, FolderPack.TempFolder) && !SendLater.IsHolmsOwn(path, beamTemp)) { send.Paths.Add(path); continue; }
             try
             {
-                PrivateStorage.EnsureFolder(own);
+                SecurityGuards.EnsurePrivateDirectory(own);
                 string moved = Path.Combine(own, Path.GetFileName(path));
                 File.Move(path, moved);
-                PrivateStorage.SecureFile(moved);
+                SecurityGuards.SetPrivatePermissions(moved);
                 send.Paths.Add(moved);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Diag.Log("Send later: " + ex.GetType().Name); }
@@ -192,11 +229,8 @@ public sealed partial class NotchWindow
         _settings.Save();
         try
         {
-            if (SendLater.IsSafeId(send.Id))
-            {
-                string own = Path.Combine(SendLater.Folder, send.Id);
-                if (Directory.Exists(own) && !PrivateStorage.IsLink(own)) Directory.Delete(own, recursive: true);
-            }
+            string own = Path.Combine(SendLater.Folder, send.Id);
+            if (SendLater.IsSafeId(send.Id) && Directory.Exists(own) && !SecurityGuards.IsLink(own)) Directory.Delete(own, recursive: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         ShowLaterRows();
@@ -211,7 +245,7 @@ public sealed partial class NotchWindow
             if (!Directory.Exists(SendLater.Folder)) return;
             var ids = _settings.SendQueue.Where(q => SendLater.IsSafeId(q.Id)).Select(q => q.Id).ToHashSet();
             foreach (var dir in Directory.GetDirectories(SendLater.Folder))
-                if (!ids.Contains(Path.GetFileName(dir)) && !PrivateStorage.IsLink(dir)) Directory.Delete(dir, recursive: true);
+                if (!ids.Contains(Path.GetFileName(dir)) && !SecurityGuards.IsLink(dir)) Directory.Delete(dir, recursive: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
@@ -234,7 +268,7 @@ public sealed partial class NotchWindow
             if (friend == null || SendLater.Expired(send, now))
             {
                 Unqueue(send);
-                ShowPeek(LaterGlyph, friend == null ? $"Not sent: {send.FriendName} is no longer a friend" : $"Couldn't reach {send.FriendName} within a week", "", null, seconds: 5);
+                ShowPeek(LaterGlyph, friend == null ? L10n.Format("Not sent: {0} is no longer a friend", send.FriendName) : L10n.Format("Couldn't reach {0} within a week", send.FriendName), "", null, seconds: 5);
                 continue;
             }
             if (SendLater.AskDue(send, now)) { _friends.AskIfHere(friend); send.AskedUtc = now; }
@@ -253,7 +287,7 @@ public sealed partial class NotchWindow
     async void TrySendQueued(Friend friend)
     {
         if (Queued(friend).FirstOrDefault() is not { } send || _laterSending.Contains(send.Id)) return;
-        if (_busy || _taskVisible || _sharing || _hiddenForFullscreen || !_settings.Beam)
+        if (_busy || _taskVisible || _sharing || _hiddenForFullscreen || HiddenByChoice || !_settings.Beam)
         {
             _laterSoon.Stop();
             _laterSoon.Start();
@@ -263,7 +297,7 @@ public sealed partial class NotchWindow
         if (paths.Count == 0)
         {
             Unqueue(send);
-            ShowPeek(LaterGlyph, $"Not sent to {friend.Name}: the files are gone", "", null, seconds: 5);
+            ShowPeek(LaterGlyph, L10n.Format("Not sent to {0}: the files are gone", friend.Name), "", null, seconds: 5);
             return;
         }
         _laterSending.Add(send.Id);
@@ -281,12 +315,12 @@ public sealed partial class NotchWindow
             var row = new Grid { Margin = new Thickness(2, 12, 2, 0), ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
             row.Children.Add(new TextBlock { Text = LaterGlyph, FontFamily = IconFont, FontSize = 14, Foreground = TimerOrange, VerticalAlignment = VerticalAlignment.Center });
             var text = new StackPanel { Margin = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
-            text.Children.Add(new TextBlock { Text = $"For {send.FriendName}: {SendLater.Describe(send)}", FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-            text.Children.Add(new TextBlock { Text = _settings.SendLater ? "Goes when their HolyNotch is back" : "Paused (Send later is off)", FontSize = 11, Foreground = Dim });
+            text.Children.Add(new TextBlock { Text = L10n.Format("For {0}: {1}", send.FriendName, SendLater.Describe(send)), FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
+            text.Children.Add(new TextBlock { Text = _settings.SendLater ? L10n.T("Goes when their HolyNotch is back") : L10n.T("Paused (Send later is off)"), FontSize = 11, Foreground = Dim });
             Grid.SetColumn(text, 1);
             row.Children.Add(text);
             var cancel = NotchButton.Pill();
-            cancel.Label = "Don't send";
+            cancel.Label = L10n.T("Don't send");
             cancel.VerticalAlignment = VerticalAlignment.Center;
             var which = send;
             cancel.Click += () => Unqueue(which);

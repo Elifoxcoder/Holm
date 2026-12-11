@@ -10,7 +10,11 @@ namespace WinNotch;
 
 internal sealed class AppSettings
 {
+    public string Language { get; set; } = "system";
     public bool Animations { get; set; } = true;
+    public bool WinterSidebarHat { get; set; } = true;
+    public WinterFeature WinterFeatures { get; set; } = Winter.Defaults;
+    public DateOnly? WinterSleighSeen { get; set; }
     /// <summary>The notch and its parts spring into place with a bounce; off, they glide in without overshooting.</summary>
     public bool Bounce { get; set; } = true;
     /// <summary>How far the bounce swings: 1 is normal, 0.5 subtle, up to 1.5 lively.</summary>
@@ -86,9 +90,17 @@ internal sealed class AppSettings
     public List<Reminder> ReminderList { get; set; } = new();
     /// <summary>The calculator in the open notch. Off by default.</summary>
     public bool Calculator { get; set; }
+    /// <summary>The calculator as a keypad, as on a phone: a big number, round keys, = again repeats. Off: you type the sum.</summary>
+    public bool CalculatorKeypad { get; set; }
+    /// <summary>Scientific keys in the calculator: √, x², xʸ, 1/x, π, brackets, sin, cos, tan, ln, log, n!.</summary>
+    public bool CalculatorScientific { get; set; }
+    /// <summary>The search tool in the open notch: type, press Enter, and the results open in your browser.</summary>
+    public bool WebSearch { get; set; } = true;
+    /// <summary>The search engine the search tool uses (<see cref="WinNotch.WebSearch"/>'s ids).</summary>
+    public string SearchEngine { get; set; } = "google";
     /// <summary>The last 20 things copied, in the open notch. The list itself is never saved. Off by default.</summary>
     public bool ClipboardHistory { get; set; }
-    /// <summary>The TOTP authenticator tab in the open notch. On by default.</summary>
+    /// <summary>The authenticator in the open notch: 2FA codes, and an offer to add a 2FA key or QR link you copy. The codes themselves stay sealed on this PC.</summary>
     public bool Totp { get; set; } = true;
     /// <summary>The mixer in the open notch: a slider per app. Off by default.</summary>
     public bool AppVolume { get; set; }
@@ -119,7 +131,13 @@ internal sealed class AppSettings
     /// <summary>Show unread messenger badges (e.g. WhatsApp, Discord) on the closed/minimized notch. On by default.</summary>
     public bool ClosedNotchMessages { get; set; } = true;
     /// <summary>Custom width (in DIPs) of the expanded desktop notch (420–820, default 520).</summary>
-    public double ExpandedWidth { get; set; } = 520;
+    public double ExpandedWidth { get; set; } = DefaultExpandedWidth;
+
+    internal const double DefaultExpandedWidth = 520, MinExpandedWidth = 420, MaxExpandedWidth = 820;
+
+    internal static double ClampExpandedWidth(double width)
+        => double.IsFinite(width) && width > 0 ? Math.Clamp(width, MinExpandedWidth, MaxExpandedWidth) : DefaultExpandedWidth;
+
     /// <summary>A login code the phone found in a notification pops out with Copy (the phone app's "Codes to your PC").</summary>
     public bool PhoneCodes { get; set; } = true;
     /// <summary>Holm takes the volume and media keys, so Windows' own pop-up stays away and only the notch shows them. Off by default.</summary>
@@ -252,10 +270,10 @@ internal sealed class AppSettings
     public long? FriendsHolmRelaySince { get; set; }
     /// <summary>Ids of the last notes handled, so catching up never handles one twice.</summary>
     public List<string> FriendsSeen { get; set; } = new();
-    /// <summary>Local Unix times parallel to <see cref="FriendsSeen"/>. Missing entries are legacy/unknown until migrated.</summary>
+    /// <summary>Local Unix times parallel to <see cref="FriendsSeen"/>. Missing entries are treated as migrated now.</summary>
     public List<long> FriendsSeenTimes { get; set; } = new();
     /// <summary>
-    /// This PC among the account's devices (Sharing/OwnDevices.cs): made once, never synced, so each PC and phone has
+    /// This PC among the account's devices (Sharing/OwnDevices.cs): made once, never synced, so each PC has
     /// its own and skips its own notes in the shared inbox.
     /// </summary>
     public string? DeviceId { get; set; }
@@ -286,18 +304,6 @@ internal sealed class AppSettings
     /// <summary>Local yyyy-MM-dd date on which the "can badge out" notification was already shown.</summary>
     public string? ExtranetNotifiedDate { get; set; }
 
-    // ───────────── Settings password lock (per-device only, off by default) ─────────────
-    public bool SettingsLockEnabled { get; set; } = false;
-    public string? SettingsLockHash { get; set; }
-
-    // ───────────── Experimental: Holm Bridge (separate identity on relay.holmnotch.ch, off by default) ─────────────
-    public bool HolmBridgeEnabled { get; set; } = false;
-    public string? HolmBridgeTopic { get; set; }
-    public string? HolmBridgePrivateKey { get; set; }
-    public List<Friend> HolmBridgeFriends { get; set; } = new();
-    public Dictionary<string, List<HolmBridgeMessage>> HolmBridgeChats { get; set; } = new();
-    public long HolmBridgeSince { get; set; }
-
     // ───────────── Ämtli / Dienstplan (Fenster öffnen & Essraum putzen, per-device, off by default) ─────────────
     public bool DutiesEnabled { get; set; } = false;
     public string? DutiesPersonName { get; set; }
@@ -309,9 +315,12 @@ internal sealed class AppSettings
     public string DutiesAfternoonClose { get; set; } = "15:15";
     public List<string> DutiesNotifiedKeys { get; set; } = new();
 
-    // ───────────── Optional Apple Music-style synced lyrics (off by default) ─────────────
+    /// <summary>Optional time-synced lyrics via LRCLIB in the open music player (off by default).</summary>
     public bool Lyrics { get; set; } = false;
-
+    /// <summary>Optional per-device password lock for opening HolyNotch Settings (off by default, never synced).</summary>
+    public bool SettingsLockEnabled { get; set; }
+    /// <summary>PBKDF2-SHA256 hash of the local Settings password (<see cref="SettingsLock"/>); never synced.</summary>
+    public string? SettingsLockHash { get; set; }
     static string FilePath => Path.Combine(Diag.Folder, "settings.json");
     static readonly object SaveGate = new();
 
@@ -323,8 +332,20 @@ internal sealed class AppSettings
 
     public static AppSettings Load()
     {
-        try { return JsonSerializer.Deserialize<AppSettings>(PrivateStorage.ReadAllText(FilePath)) ?? new(); }
-        catch { return new(); }
+        try
+        {
+            if (Directory.Exists(Diag.Folder)) SecurityGuards.EnsurePrivateDirectory(Diag.Folder);
+            if (!File.Exists(FilePath)) return new();
+            SecurityGuards.SetPrivatePermissions(FilePath);
+            return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath)) ?? new();
+        }
+        catch (Exception ex)
+        {
+            // Defaults are saved over the file soon: keep the unreadable one (friends, identity key, notes) beside it.
+            Diag.Log("Settings unreadable, kept as settings.json.corrupt: " + ex.Message);
+            try { File.Copy(FilePath, FilePath + ".corrupt", overwrite: true); } catch { }
+            return new();
+        }
     }
 
     public void Save()
@@ -335,8 +356,8 @@ internal sealed class AppSettings
             string path = FilePath;
             try
             {
-                PrivateStorage.WriteAllTextAtomic(path, JsonSerializer.Serialize(this));
-                PrivateStorage.SecureDataFolder(Diag.Folder);
+                SecurityGuards.EnsurePrivateDirectory(Diag.Folder);
+                SecurityGuards.WritePrivateFile(path, JsonSerializer.Serialize(this));
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -362,8 +383,9 @@ internal static class FormerName
             string now = Path.Combine(Diag.Folder, "settings.json");
             if (!File.Exists(now) && File.Exists(before))
             {
-                PrivateStorage.EnsureFolder(Diag.Folder);
-                PrivateStorage.WriteAllTextAtomic(now, PrivateStorage.ReadAllText(before));
+                SecurityGuards.EnsurePrivateDirectory(Diag.Folder);
+                File.Copy(before, now);
+                SecurityGuards.SetPrivatePermissions(now);
             }
         }
         catch (Exception ex) { Diag.Error(ex); }
@@ -418,7 +440,7 @@ internal static class Diag
 #endif
         null;
 
-    internal static void EnsureFolder() => PrivateStorage.SecureDataFolder(Folder);
+    internal static void EnsureFolder() => SecurityGuards.EnsurePrivateDirectory(Folder);
 
     public static void Log(string message)
     {
@@ -427,18 +449,29 @@ internal static class Diag
 
     public static void Error(Exception ex) => Write("error.log", ex.ToString());
 
+    static readonly object WriteGate = new();
+
+    /// <summary>
+    /// One writer at a time (log lines from several threads never interleave). The log is created private, 0600 on
+    /// Unix, before the first line goes in, through the open handle; a link in its place is refused, not followed.
+    /// </summary>
     static void Write(string file, string message)
     {
         lock (WriteGate)
         {
             try
             {
-                EnsureFolder();
-                PrivateStorage.AppendAllText(Path.Combine(Folder, file), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+                SecurityGuards.EnsurePrivateDirectory(Folder);
+                string logPath = Path.Combine(Folder, file);
+                if (SecurityGuards.IsLink(logPath)) return;
+                var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.ReadWrite | FileShare.Delete };
+                if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                using var stream = new FileStream(logPath, options);
+                SecurityGuards.SetPrivatePermissions(stream);
+                byte[] line = new System.Text.UTF8Encoding(false).GetBytes($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+                stream.Write(line, 0, line.Length);
             }
             catch { }
         }
     }
-
-    static readonly object WriteGate = new();
 }

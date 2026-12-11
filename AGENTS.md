@@ -34,10 +34,6 @@ Holm.slnx
 │   └── Linux*Platform.cs      # IPlatformServices adapter implementations + LinuxScreenGrabber
 ├── Holm.Tests/                # net10.0 xUnit suite (runs on Windows and Linux)
 │   └── Linux/                 # Pure-logic tests for the Linux backend
-├── mobile/                    # Holm for Android (Flutter): Beam, clipboard, chat, notes, the Dynamic Notch; see mobile/README.md
-│   ├── lib/                   # Dart: net/ (Holm's protocols), notch/ (the notch's engine and views), ui/, update.dart
-│   ├── android/app/src/main/  # NotchService (accessibility overlay), NotchListener, NotchBridge, Updates, ShizukuGrant
-│   └── tool/                  # sign-release.ps1, publish-update.ps1 (the app's own update server)
 ├── extension/focumon/         # Browser extension feeding Focumon status to FocumonLink
 ├── tools/
 │   ├── icon-font/             # Fluent System Icons builder mapped to Segoe codepoints (HolmIcons.ttf)
@@ -200,7 +196,7 @@ Every running Holm finds it within two hours: the updater asks `releases/latest`
    - `Holm.exe` (the Windows app),
    - `Holm-<version>-win-x64.zip` (only `Holm.exe`, `LICENSE`, `README.txt`: the updater refuses anything else, and an exe whose file version isn't `<version>.0`),
    - `Holm-<version>-linux-x64.tar.gz` (`Holm`, `LICENSE`, `README.txt`).
-4. Check the release page: the three files, the notes, marked *Latest*. The Release workflow then starts the *Website* workflow (`gh workflow run website.yml -f deploy=true`; a release made with the workflow token doesn't trigger it by itself). Check that this run passed and its *deploy* job published the site; if not, start *Actions › Website › Run workflow* on `main` with *deploy* on.
+4. Check the release page: the three files, the notes, marked *Latest*. The Release workflow then starts the *Website* workflow (`gh workflow run website.yml -f deploy=true`; a release made with the workflow token doesn't trigger it by itself). Check that this run passed and its *worker* job published holmnotch.ch (the Cloudflare Worker `holm-website`; the *deploy* job only updates GitHub Pages, which does not serve the domain); if not, start *Actions › Website › Run workflow* on `main` with *deploy* on.
 5. Never change, delete or re-upload a published release's files; a broken release is fixed by the next version.
 
 ### Dev prerelease

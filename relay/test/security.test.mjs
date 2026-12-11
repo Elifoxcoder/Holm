@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createLimiter, declaredTooLarge, readText, sameAdminKey, withAdminHeaders } from "../src/security.js";
+import { createLimiter, declaredTooLarge, isHolmClient, readText, requestIp, sameAdminKey, withAdminHeaders } from "../src/security.js";
 
 test("limiters expire at the window boundary and bound remembered keys", () => {
   let time = 1_000_000;
@@ -70,13 +70,41 @@ test("admin key comparison handles unequal lengths and Unicode", async () => {
   assert.equal(await sameAdminKey("schlüssel-🔑", "schlüssel-🔑"), true);
 });
 
-test("admin hardening preserves the response and adds every required header", async () => {
+test("admin hardening preserves custom CSP and adds default headers on 404/errors", async () => {
   const response = withAdminHeaders(new Response("not found", { status: 404, headers: { "content-type": "text/plain" } }));
   assert.equal(response.status, 404);
   assert.equal(await response.text(), "not found");
-  assert.match(response.headers.get("content-security-policy"), /default-src 'none'/);
-  assert.match(response.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.equal(response.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'");
   assert.equal(response.headers.get("x-frame-options"), "DENY");
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
   assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+
+  const nonceResponse = withAdminHeaders(new Response("<html/>", { headers: { "content-security-policy": "default-src 'none'; script-src 'nonce-abc'" } }));
+  assert.equal(nonceResponse.headers.get("content-security-policy"), "default-src 'none'; script-src 'nonce-abc'");
+});
+
+test("requestIp trims and caps cf-connecting-ip", () => {
+  assert.equal(requestIp(new Request("https://relay/", { headers: { "cf-connecting-ip": " 10.1.2.3 " } })), "10.1.2.3");
+  assert.equal(requestIp(new Request("https://relay/")), "local");
+  assert.equal(requestIp(new Request("https://relay/", { headers: { "cf-connecting-ip": "x".repeat(65) } })), "local");
+});
+
+test("isHolmClient accepts Holm and HolyNotch clients and rejects bare/foreign requests", () => {
+  // Holm 1.18+ (User-Agent: Holm-Friends/1), newer Holm (X-Holm-Client: holm/2), and HolyNotch clients.
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1" } })), true);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1", "x-holm-client": "holm/2" } })), true);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "HolyNotch/2.9" } })), true);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1", "x-holm-client": "holynotch/2" } })), true);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1", origin: "https://holynotch.62-83-85-236.sslip.io" } })), true);
+
+  // Strict opt-in mode requires X-Holm-Client: holm/<ver> or holynotch/<ver>.
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1" } }), { REQUIRE_CLIENT_HEADER: "1" }), false);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1", "x-holm-client": "holm/2" } }), { REQUIRE_CLIENT_HEADER: "1" }), true);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1", "x-holm-client": "holynotch/2" } }), { REQUIRE_CLIENT_HEADER: "1" }), true);
+
+  // Bare HttpClient with no User-Agent or foreign User-Agent is rejected.
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a")), false);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "curl/8.5.0" } })), false);
+  assert.equal(isHolmClient(new Request("https://relay/wnf-a", { headers: { "user-agent": "Holm-Friends/1", "x-holm-client": "unknown/1" } })), false);
 });

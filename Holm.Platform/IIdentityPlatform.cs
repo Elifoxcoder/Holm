@@ -19,49 +19,52 @@ public interface IIdentityPlatform
 /// <summary>
 /// Linux: sealed with AES-GCM under a key of this user's own, in a file only they can read (as ssh and
 /// gpg keep theirs). Copying the settings to another computer leaves the secret behind, as with Windows' DPAPI.
+/// The key file and its folder are opened with O_NOFOLLOW and checked on the open handle (type, owner, mode),
+/// not by path, so a link swapped in between check and read is never followed; a new key is published with link(2),
+/// which fails when another process published first instead of replacing its key.
 /// </summary>
 public class UnixIdentityPlatform : IIdentityPlatform
 {
-    readonly string _keyFile;
     static readonly object KeyGate = new();
+    static readonly UnixFileMode PrivateDirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    static readonly UnixFileMode PrivateFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    static readonly UnixFileMode GroupOrOtherBits =
+        UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
 
-    const int LinuxRegularFile = 0x8000, LinuxDirectory = 0x4000, FileTypeMask = 0xF000, PermissionMask = 0xFFF;
-    const int OpenReadOnly = 0x00000000, OpenDirectory = 0x00010000, OpenNoFollow = 0x00020000, OpenNonBlock = 0x00000800, OpenCloseExec = 0x00080000;
+    // open(2) flags. Only O_DIRECTORY and O_NOFOLLOW differ between the x86 and the ARM kernels.
+    const int OpenReadOnly = 0, OpenNonBlock = 0x800, OpenCloseExec = 0x80000;
+    static readonly bool ArmFlags = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64;
+    static int OpenDirectory => ArmFlags ? 0x4000 : 0x10000;
+    static int OpenNoFollow => ArmFlags ? 0x8000 : 0x20000;
 
-    [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int Open(string path, int flags, uint mode);
-    [DllImport("libc", EntryPoint = "link", SetLastError = true)] static extern int Link(string oldPath, string newPath);
-    [DllImport("libc", EntryPoint = "unlink", SetLastError = true)] static extern int Unlink(string path);
-    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)] static extern int FStat(int fd, out StatBuffer stat);
-    [DllImport("libc", EntryPoint = "fchmod", SetLastError = true)] static extern int FChmod(int fd, uint mode);
-    [DllImport("libc", EntryPoint = "geteuid", SetLastError = true)] static extern uint GetEffectiveUserId();
+    const int ENOENT = 2, EPERM = 1, EXDEV = 18, EMLINK = 31, ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95;
+    const int AtEmptyPath = 0x1000;
+    const uint StatxBasicStats = 0x7FF;
+    const uint FileTypeMask = 0xF000, RegularFile = 0x8000, DirectoryType = 0x4000;
 
-    // Linux x64's struct stat, all 144 bytes: the times are struct timespec (seconds and nanoseconds each). A shorter
-    // buffer let fstat write past it onto the stack. The handle, not the path, is checked.
-    [StructLayout(LayoutKind.Sequential, Size = 144)]
-    struct StatBuffer
-    {
-        public ulong Device, Inode, Links;
-        public uint Mode, UserId, GroupId, Pad0;
-        public ulong DeviceId;
-        public long Size, BlockSize, Blocks;
-        public long AccessSeconds, AccessNanoseconds, ModificationSeconds, ModificationNanoseconds, ChangeSeconds, ChangeNanoseconds;
-        public long Reserved0, Reserved1, Reserved2;
-    }
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mode);
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)] static extern int Link([MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath, [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
+    [DllImport("libc", EntryPoint = "unlink", SetLastError = true)] static extern int Unlink([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+    [DllImport("libc", EntryPoint = "geteuid")] static extern uint GetEffectiveUserId();
+    // statx has the same layout on every architecture (struct stat does not: the fork's fixed 144-byte layout is x86_64 only).
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    static extern int Statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, byte[] buffer);
+
+    readonly string _keyFile;
 
     public UnixIdentityPlatform(string folder) => _keyFile = Path.Combine(folder, "secret.key");
 
-    /// <summary>Whether a Linux directory is a real directory owned by this effective user (used for XDG_RUNTIME_DIR).</summary>
+    /// <summary>Whether a Linux directory is a real directory (not a link) owned by this effective user (used for XDG_RUNTIME_DIR).</summary>
     public static bool IsOwnedByCurrentUser(string directory)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!OperatingSystem.IsLinux() || string.IsNullOrWhiteSpace(directory) || directory.Contains('\0')) return false;
         try
         {
             int fd = Open(directory, OpenReadOnly | OpenDirectory | OpenNoFollow | OpenNonBlock | OpenCloseExec, 0);
             if (fd < 0) return false;
             using var handle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
-            return FStat(handle.DangerousGetHandle().ToInt32(), out StatBuffer stat) == 0
-                && (stat.Mode & FileTypeMask) == LinuxDirectory
-                && stat.UserId == GetEffectiveUserId();
+            return TryStat(handle, out var stat) && stat.IsDirectory && stat.UserId == GetEffectiveUserId();
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or IOException or UnauthorizedAccessException)
         {
@@ -95,134 +98,202 @@ public class UnixIdentityPlatform : IIdentityPlatform
     {
         lock (KeyGate)
         {
+            string dir = Path.GetDirectoryName(Path.GetFullPath(_keyFile))!;
+            if (!create && !Directory.Exists(dir)) throw new CryptographicException("No key on this computer.");
+            EnsurePrivateFolder(dir);
+
+            byte[]? existing = TryReadKey();
+            if (existing != null) return existing;
+            if (!create) throw new CryptographicException("No key on this computer.");
+
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            string temp = Path.Combine(dir, ".secret-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant() + ".tmp");
             try
             {
-                string folder = Path.GetDirectoryName(_keyFile)!;
-                EnsurePrivateFolder(folder);
-                if (File.Exists(_keyFile)) return ReadKey();
-                if (!create) throw new CryptographicException("No key on this computer.");
-
-                // Same-directory temp + atomic link publishes one complete key, including when two Holm processes start together.
-                string temp = Path.Combine(folder, $".secret.key.{Guid.NewGuid():N}.tmp");
-                try
+                var options = new FileStreamOptions
                 {
-                    byte[] key = RandomNumberGenerator.GetBytes(32);
-                    var options = new FileStreamOptions
-                    {
-                        Mode = FileMode.CreateNew,
-                        Access = FileAccess.Write,
-                        Share = FileShare.None,
-                    };
-                    if (OperatingSystem.IsLinux()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-                    using (var file = new FileStream(temp, options))
-                    {
-                        if (OperatingSystem.IsLinux()) File.SetUnixFileMode(file.SafeFileHandle, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                        VerifyHandle(file.SafeFileHandle, directory: false, fixDirectoryMode: false);
-                        file.Write(key);
-                        file.Flush(flushToDisk: true);
-                    }
-                    PublishKeyAtomically(temp, _keyFile);
-                }
-                finally
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                };
+                if (!OperatingSystem.IsWindows())
+                    options.UnixCreateMode = PrivateFileMode;
+                // Created for the user alone before anything is written into it, then atomically published.
+                using (var file = new FileStream(temp, options))
                 {
-                    try { File.Delete(temp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    file.Write(key);
+                    file.Flush(flushToDisk: true);
                 }
-                return ReadKey(); // read the winner, never return bytes that were not atomically published
+                if (!OperatingSystem.IsWindows())
+                {
+                    try { File.SetUnixFileMode(temp, PrivateFileMode); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+                }
+                if (PublishKeyAtomically(temp, _keyFile)) return key;
+                // Another process published first; discard ours and use the installed key.
+                return TryReadKey() ?? throw new CryptographicException("The identity key disappeared while it was being created.");
             }
-            catch (CryptographicException) { throw; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            finally
             {
-                throw new CryptographicException("Holm's identity key is not private to this user.", ex);
+                try { File.Delete(temp); } catch { }
             }
         }
     }
 
     /// <summary>
-    /// Publishes a completed key without a check-then-rename race. Linux link(2) fails atomically with EEXIST when
-    /// another Holm process won; unlike File.Move's no-overwrite fallback, it can never replace that winner.
+    /// Makes <paramref name="temp"/> the key file unless one exists already; true when this call published it.
+    /// On Linux: link(2) fails with EEXIST instead of replacing, so of several processes exactly one wins (rename
+    /// and File.Move can't promise that). The caller removes its own temporary name afterwards.
     /// </summary>
     static bool PublishKeyAtomically(string temp, string keyFile)
     {
-        if (!OperatingSystem.IsLinux())
+        if (OperatingSystem.IsLinux())
         {
-            try { File.Move(temp, keyFile, overwrite: false); return true; }
-            catch (IOException) when (File.Exists(keyFile)) { return false; }
+            try
+            {
+                if (Link(temp, keyFile) == 0)
+                {
+                    Unlink(temp); // best effort; the caller's finally removes it too
+                    return true;
+                }
+                int error = Marshal.GetLastPInvokeError();
+                if (error != EPERM && error != EXDEV && error != EMLINK && error != EOPNOTSUPP && error != ENOSYS)
+                {
+                    if (File.Exists(keyFile) || LinkExists(keyFile)) return false; // published (or planted) by someone else: ReadKey judges it
+                    throw new IOException("Couldn't publish Holm's identity key.", error);
+                }
+                // This file system has no hard links (FAT, some network shares): fall through to File.Move.
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
         }
-
-        if (Link(temp, keyFile) == 0)
-        {
-            Unlink(temp); // best effort; the caller's finally also removes its own temp name
-            return true;
-        }
-        int error = Marshal.GetLastPInvokeError();
-        if (File.Exists(keyFile)) return false; // a concurrent process published first; ReadKey validates it
-        throw new IOException("Couldn't publish Holm's identity key.", error);
+        try { File.Move(temp, keyFile, overwrite: false); return true; }
+        catch (IOException) when (File.Exists(keyFile)) { return false; }
     }
 
-    byte[] ReadKey()
+    static bool LinkExists(string path)
+    {
+        try { return new FileInfo(path).LinkTarget != null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>The key, or null when there is no key file yet. A link, another owner, a wrong mode or length throws.</summary>
+    byte[]? TryReadKey()
     {
         if (!OperatingSystem.IsLinux())
         {
-            RejectLink(_keyFile);
+            var info = new FileInfo(_keyFile);
+            if (!info.Exists && info.LinkTarget == null) return null;
+            if (IsLink(info)) throw new CryptographicException("Key file must not be a symlink.");
+            if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(_keyFile) & GroupOrOtherBits) != 0)
+                throw new CryptographicException("Key file permissions are too broad.");
             byte[] bytes = File.ReadAllBytes(_keyFile);
-            if (bytes.Length != 32) throw new CryptographicException("The identity key has the wrong length.");
+            if (bytes.Length != 32) throw new CryptographicException("Key file is invalid.");
             return bytes;
         }
 
         int fd = Open(_keyFile, OpenReadOnly | OpenNoFollow | OpenNonBlock | OpenCloseExec, 0);
-        if (fd < 0) throw new IOException("Couldn't open Holm's identity key.", Marshal.GetLastPInvokeError());
+        if (fd < 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error == ENOENT) return null;
+            if (error == ELOOP) throw new CryptographicException("Key file must not be a symlink.");
+            throw new IOException("Couldn't open Holm's identity key.", error);
+        }
         using var handle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
-        VerifyHandle(handle, directory: false, fixDirectoryMode: false);
-        using var file = new FileStream(handle, FileAccess.Read, bufferSize: 4096, isAsync: false);
-        if (file.Length != 32) throw new CryptographicException("The identity key has the wrong length.");
+        bool verified = VerifyHandle(handle, directory: false);
+        using var stream = new FileStream(handle, FileAccess.Read, bufferSize: 1, isAsync: false);
+        if (!verified && !stream.CanSeek) throw new CryptographicException("Key file is not a regular file.");
+        if (stream.Length != 32) throw new CryptographicException("Key file is invalid.");
         byte[] key = new byte[32];
-        file.ReadExactly(key);
+        stream.ReadExactly(key);
         return key;
     }
 
-    void EnsurePrivateFolder(string folder)
+    /// <summary>The private folder: not a link, ours, and mode 0700 (set through the open handle when it was wider).</summary>
+    static void EnsurePrivateFolder(string dir)
     {
-        string full = Path.GetFullPath(folder);
-        var info = new DirectoryInfo(full);
-        if (info.Exists && IsLink(info)) throw new IOException("Holm won't keep its identity key in a linked folder.");
-        if (OperatingSystem.IsLinux()) Directory.CreateDirectory(full, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        else Directory.CreateDirectory(full);
-        if (!OperatingSystem.IsLinux()) return;
-        int fd = Open(full, OpenReadOnly | OpenDirectory | OpenNoFollow | OpenCloseExec, 0);
-        if (fd < 0) throw new IOException("Couldn't open Holm's private identity folder.", Marshal.GetLastPInvokeError());
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(dir);
+            return;
+        }
+        var info = new DirectoryInfo(dir);
+        if (info.Exists && IsLink(info)) throw new CryptographicException("Key directory must not be a symlink.");
+        Directory.CreateDirectory(dir, PrivateDirMode);
+        if (!OperatingSystem.IsLinux())
+        {
+            try { File.SetUnixFileMode(dir, PrivateDirMode); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+            return;
+        }
+        int fd = Open(dir, OpenReadOnly | OpenDirectory | OpenNoFollow | OpenNonBlock | OpenCloseExec, 0);
+        if (fd < 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error == ELOOP) throw new CryptographicException("Key directory must not be a symlink.");
+            throw new IOException("Couldn't open Holm's private identity folder.", error);
+        }
         using var handle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
-        VerifyHandle(handle, directory: true, fixDirectoryMode: true);
+        VerifyHandle(handle, directory: true);
+        try { File.SetUnixFileMode(handle, PrivateDirMode); } // fchmod: on the folder we checked, not on a path
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
     }
 
-    void VerifyHandle(SafeFileHandle handle, bool directory, bool fixDirectoryMode)
+    /// <summary>
+    /// Checks the open handle: right type, ours, and (for the key file) no group or other bits. Returns false when the
+    /// kernel has no statx (type and owner can't be read then; the mode still is checked).
+    /// </summary>
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    static bool VerifyHandle(SafeFileHandle handle, bool directory)
     {
-        if (!OperatingSystem.IsLinux()) return;
-        int fd = handle.DangerousGetHandle().ToInt32();
-        if (FStat(fd, out StatBuffer stat) != 0) throw new IOException("Couldn't inspect Holm's identity key.", Marshal.GetLastPInvokeError());
-        if ((stat.Mode & FileTypeMask) != (directory ? LinuxDirectory : LinuxRegularFile))
-            throw new CryptographicException("Holm's identity key is not a regular private file.");
-        if (stat.UserId != GetEffectiveUserId()) throw new CryptographicException("Holm's identity key belongs to another user.");
-        const uint PrivateDirectory = 0x1C0, PrivateFile = 0x180; // 0700 and 0600
-        uint permissions = stat.Mode & PermissionMask;
-        if (directory && fixDirectoryMode && permissions != PrivateDirectory)
+        bool known = TryStat(handle, out var stat);
+        if (known)
         {
-            if (FChmod(fd, PrivateDirectory) != 0 || FStat(fd, out stat) != 0)
-                throw new IOException("Couldn't make Holm's identity folder private.", Marshal.GetLastPInvokeError());
-            permissions = stat.Mode & PermissionMask;
+            if (directory ? !stat.IsDirectory : !stat.IsRegularFile)
+                throw new CryptographicException("Holm's identity key is not a regular private file.");
+            if (stat.UserId != GetEffectiveUserId())
+                throw new CryptographicException("Holm's identity key belongs to another user.");
         }
-        if (permissions != (directory ? PrivateDirectory : PrivateFile))
-            throw new CryptographicException("Holm's identity key has unsafe permissions.");
+        if (!directory && (File.GetUnixFileMode(handle) & GroupOrOtherBits) != 0)
+            throw new CryptographicException("Key file permissions are too broad.");
+        return known;
+    }
+
+    readonly record struct StatInfo(uint Mode, uint UserId)
+    {
+        public bool IsRegularFile => (Mode & FileTypeMask) == RegularFile;
+        public bool IsDirectory => (Mode & FileTypeMask) == DirectoryType;
+    }
+
+    static bool TryStat(SafeFileHandle handle, out StatInfo stat)
+    {
+        stat = default;
+        try
+        {
+            var buffer = new byte[256];
+            int fd = checked((int)handle.DangerousGetHandle());
+            if (Statx(fd, "", AtEmptyPath, StatxBasicStats, buffer) != 0)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error == ENOSYS) return false;
+                throw new IOException("Couldn't inspect Holm's identity key.", error);
+            }
+            uint mask = BitConverter.ToUInt32(buffer, 0);
+            const uint TypeAndMode = 0x1 | 0x2, Uid = 0x8;
+            if ((mask & TypeAndMode) != TypeAndMode || (mask & Uid) == 0) return false;
+            stat = new StatInfo(BitConverter.ToUInt16(buffer, 28), BitConverter.ToUInt32(buffer, 20));
+            return true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
     }
 
     static bool IsLink(FileSystemInfo info)
     {
         try { return info.LinkTarget != null || (info.Attributes & FileAttributes.ReparsePoint) != 0; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
-    }
-
-    static void RejectLink(string path)
-    {
-        if (IsLink(new FileInfo(path))) throw new IOException("Holm won't read its identity key through a link.");
     }
 
     public virtual string AccountName()

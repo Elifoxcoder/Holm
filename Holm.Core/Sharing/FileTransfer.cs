@@ -29,12 +29,12 @@ public static class FileTransfer
     public const int MaxFiles = 1000;
     public const long MaxTotalBytes = 100L * 1024 * 1024 * 1024;
 
-    /// <summary>A peer has this long to send its first Offer, and this long between accepted file frames.</summary>
-    public static readonly TimeSpan InitialOfferTimeout = TimeSpan.FromSeconds(15);
-    public static readonly TimeSpan IdleFrameTimeout = TimeSpan.FromSeconds(30);
-
     /// <summary>A beamed text is at most this big; anything larger is an ordinary file.</summary>
     public const long MaxTextBytes = 1024 * 1024;
+    /// <summary>Maximum wait for the initial Offer frame after handshake.</summary>
+    public static readonly TimeSpan OfferTimeout = TimeSpan.FromSeconds(10);
+    /// <summary>Maximum idle wait for each Data/Done frame during an accepted transfer.</summary>
+    public static readonly TimeSpan FrameIdleTimeout = TimeSpan.FromSeconds(30);
 
     // "Text" came with 1.7. Older Holm skips the field it doesn't know and saves the text as a file in Downloads.
     sealed record OfferDto(string Sender, List<FileDto> Files, bool? Text = null);
@@ -118,21 +118,21 @@ public static class FileTransfer
     public static Task<IReadOnlyList<string>?> ReceiveAsync(SecureChannel channel,
                                                             Func<ShareOffer, CancellationToken, Task<bool>> decide,
                                                             string folder, IProgress<double>? progress, CancellationToken ct,
-                                                             TimeSpan? initialOfferTimeout = null, TimeSpan? frameIdleTimeout = null)
+                                                            TimeSpan? initialOfferTimeout = null, TimeSpan? frameIdleTimeout = null)
         => ReceiveAsync(channel, decide, _ => folder, progress, ct, initialOfferTimeout, frameIdleTimeout);
 
     /// <summary>As above, with the folder chosen once the offer is known (a beamed text needn't land in Downloads).</summary>
     public static async Task<IReadOnlyList<string>?> ReceiveAsync(SecureChannel channel,
                                                                   Func<ShareOffer, CancellationToken, Task<bool>> decide,
                                                                   Func<ShareOffer, string> folderFor, IProgress<double>? progress, CancellationToken ct,
-                                                                   TimeSpan? initialOfferTimeout = null, TimeSpan? frameIdleTimeout = null)
+                                                                  TimeSpan? initialOfferTimeout = null, TimeSpan? frameIdleTimeout = null)
     {
-        TimeSpan offerWait = initialOfferTimeout ?? InitialOfferTimeout;
-        TimeSpan frameWait = frameIdleTimeout ?? IdleFrameTimeout;
+        TimeSpan offerWait = initialOfferTimeout ?? OfferTimeout;
+        TimeSpan frameWait = frameIdleTimeout ?? FrameIdleTimeout;
         if (offerWait <= TimeSpan.Zero || frameWait <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(initialOfferTimeout), "Transfer timeouts must be positive.");
 
-        var first = await AwaitFrame(channel.ReceiveAsync(ct), offerWait, ct).ConfigureAwait(false);
+        byte[] first = await AwaitFrame(channel.ReceiveAsync(ct), offerWait, ct, "Timed out waiting for the transfer offer.").ConfigureAwait(false);
         var offer = ParseOfferFrame(first);
         string folder = folderFor(offer);
 
@@ -166,12 +166,16 @@ public static class FileTransfer
         catch { Forget(pending); throw; }
         if (!accept) { Forget(pending); return null; }
 
-        // The open read gets the first frame after the answer; the rest are read one by one.
-        Task<byte[]> Next()
+        // The open read gets the first frame after the answer; the rest are read one by one with an idle timeout.
+        Task<byte[]> NextAsync()
         {
-            var next = pending ?? channel.ReceiveAsync(ct);
-            pending = null;
-            return next;
+            if (pending != null)
+            {
+                var firstRead = pending;
+                pending = null;
+                return AwaitFrame(firstRead, frameWait, ct, "Timed out waiting for transfer data.");
+            }
+            return AwaitFrame(channel.ReceiveAsync(ct), frameWait, ct, "Timed out waiting for transfer data.");
         }
 
         Directory.CreateDirectory(folder);
@@ -189,7 +193,7 @@ public static class FileTransfer
                 {
                     while (remaining > 0)
                     {
-                        var frame = await AwaitFrame(Next(), frameWait, ct).ConfigureAwait(false);
+                        var frame = await NextAsync().ConfigureAwait(false);
                         if (IsCancellation(frame)) throw new SenderCancelledException();
                         if (frame.Length < 2 || frame[0] != Data) throw new InvalidDataException("Expected file data.");
                         int length = frame.Length - 1;
@@ -205,7 +209,7 @@ public static class FileTransfer
                 current = null;
             }
 
-            var done = await AwaitFrame(Next(), frameWait, ct).ConfigureAwait(false);
+            var done = await NextAsync().ConfigureAwait(false);
             if (IsCancellation(done)) throw new SenderCancelledException();
             if (done.Length != 1 || done[0] != Done) throw new InvalidDataException("Expected the end of the transfer.");
             await channel.SendAsync(new[] { Received }, ct).ConfigureAwait(false);
@@ -227,12 +231,22 @@ public static class FileTransfer
     static void Forget(Task<byte[]>? read) => read?.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
 
     /// <summary>Bounds one frame wait without relying on a started socket read honouring cancellation.</summary>
-    static async Task<byte[]> AwaitFrame(Task<byte[]> read, TimeSpan timeout, CancellationToken ct)
+    static async Task<byte[]> AwaitFrame(Task<byte[]> read, TimeSpan timeout, CancellationToken ct, string timeoutMessage)
     {
         try { return await read.WaitAsync(timeout, ct).ConfigureAwait(false); }
-        catch { Forget(read); throw; }
+        catch (TimeoutException ex)
+        {
+            Forget(read);
+            throw new TimeoutException(timeoutMessage, ex);
+        }
+        catch
+        {
+            Forget(read);
+            throw;
+        }
     }
 
+    /// <summary>The first frame of a transfer, checked: an Offer with a sane file list, or an exception.</summary>
     internal static ShareOffer ParseOfferFrame(byte[] frame)
     {
         if (frame.Length < 2 || frame[0] != Offer) throw new InvalidDataException("Expected an offer.");
@@ -249,14 +263,14 @@ public static class FileTransfer
         long total = 0;
         foreach (var f in dto.Files)
         {
-            try { total = checked(total + f.Size); }
-            catch (OverflowException) { throw new InvalidDataException("Offer too large."); }
-            if (total > MaxTotalBytes) throw new InvalidDataException("Offer too large.");
+            if (f.Size < 0 || f.Size > MaxTotalBytes || f.Size > MaxTotalBytes - total)
+                throw new InvalidDataException("Offer too large.");
+            total += f.Size;
         }
         var files = dto.Files.Select(f => new ShareFile(SafeFileName(f.Name), f.Size)).ToList();
         string sender = CleanDisplayName(dto.Sender, 64);
         // Only one small file can be a text; anything else is saved as the files it is. A text always lands as .txt,
-        // including when Beamed text is off or the clipboard is busy: a peer must not turn copied text into a program.
+        // also when Beamed text is off or the clipboard is busy: a peer must not turn "copied text" into a program.
         bool text = dto.Text == true && files.Count == 1 && total <= MaxTextBytes;
         if (text) files[0] = files[0] with { Name = TextFileName(files[0].Name) };
         return new ShareOffer(sender.Length > 0 ? sender : "Someone", files, text);
@@ -293,6 +307,7 @@ public static class FileTransfer
         return name;
     }
 
+    /// <summary>The name a beamed text is saved under: its own stem, always ending in .txt.</summary>
     internal static string TextFileName(string name)
     {
         string stem = Path.GetFileNameWithoutExtension(name);
@@ -301,40 +316,12 @@ public static class FileTransfer
     }
 
     /// <summary>
-    /// Files Holm must never hand to the shell's Open action. They stay saved and can still be revealed, but an
-    /// executable, script, shortcut or desktop entry could run before the person has inspected it. Checked by the
-    /// final extension so double extensions and mixed case do not bypass it.
-    /// </summary>
-    public static bool IsDangerousToOpen(string? name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return false;
-        string extension = Path.GetExtension(name.TrimEnd(' ', '.'));
-        return extension.Length > 0 && DangerousExtensions.Contains(extension);
-    }
-
-    static readonly HashSet<string> DangerousExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        // Windows programs, installers and shell handlers.
-        ".exe", ".com", ".bat", ".cmd", ".msi", ".msp", ".msc", ".scr", ".pif", ".cpl", ".hta",
-        ".jar", ".jnlp", ".appref-ms", ".gadget", ".application", ".appx", ".msix", ".dll", ".ocx", ".sys", ".drv",
-        ".ps1", ".psm1", ".psd1", ".psc1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".wsc", ".sct",
-        ".scf", ".shb", ".job", ".reg", ".inf", ".ins", ".isp", ".chm", ".url", ".lnk",
-        ".py", ".pyw", ".pyc", ".pl", ".pm", ".rb", ".lua", ".tcl", ".ahk", ".au3", ".php", ".phtml",
-        // Linux programs, packages, shortcuts and executable service/desktop entries.
-        ".desktop", ".sh", ".bash", ".zsh", ".ksh", ".csh", ".fish", ".run", ".bin", ".appimage",
-        ".deb", ".rpm", ".apk", ".pkg", ".snap", ".flatpak", ".service", ".socket", ".timer", ".target",
-        ".mount", ".automount", ".swap", ".path",
-        // Other common shortcut/launcher formats a received file can travel through.
-        ".webloc", ".website",
-    };
-
-    /// <summary>
     /// What Windows forbids in a file name, written out instead of asked from the system this runs on: Linux and
     /// macOS allow nearly everything, and a file received there may well travel on to a Windows PC.
     /// </summary>
     const string InvalidOnWindows = "\"<>|:*?\\/";
 
-    static bool IsDirectionMark(char c) => c is '\u200E' or '\u200F' or '\u061C' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');
+    internal static bool IsDirectionMark(char c) => c is '\u200E' or '\u200F' or '\u061C' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');
 
     /// <summary>"photo.png", or "photo (1).png" if that is taken.</summary>
     public static string UniquePath(string folder, string name)
@@ -370,6 +357,7 @@ public static class FileTransfer
         catch { return true; }
     }
 
+    /// <summary>A name to show: no control characters and no text-direction marks (which could reverse what follows), at most <paramref name="max"/> long.</summary>
     internal static string CleanDisplayName(string? text, int max)
     {
         text = new string((text ?? "").Where(c => !char.IsControl(c) && !IsDirectionMark(c)).ToArray()).Trim();

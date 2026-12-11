@@ -28,6 +28,30 @@ internal sealed class VerityLane : Canvas
     readonly DispatcherTimer _frame = new(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(33) };
     readonly VerityRoam _roam = new(480, Size, new Random(), Headroom);
     readonly List<(double From, double To)> _free = new();
+    VerityWinter? _winter;
+    bool _pawPrints, _snowball;
+
+    public void DressForWinter(bool pawPrints, bool snowball)
+    {
+        if ((_pawPrints, _snowball) == (pawPrints, snowball)) return;
+        (_pawPrints, _snowball) = (pawPrints, snowball);
+        if (pawPrints || snowball)
+        {
+            if (_winter == null)
+            {
+                _winter = new VerityWinter();
+                Children.Insert(0, _winter);
+            }
+            _winter.Advance(0, _roam.X, FloorY, false, pawPrints, snowball);
+        }
+        else _winter?.Clear();
+    }
+
+    public void TossSnowball()
+    {
+        if (_active && _animate && _snowball && Bounds.Width > 0)
+            _winter?.Toss(_roam.X, FloorY - Size * 0.55, Bounds.Width);
+    }
     readonly TreatView _treat = new() { Width = TreatView.Size, Height = TreatView.Size, IsVisible = false, IsHitTestVisible = false };
     DateTime _last;
     bool _active, _animate = true;
@@ -49,7 +73,7 @@ internal sealed class VerityLane : Canvas
         ClipToBounds = false; // her leaps go up to the top of the notch
         Children.Add(_treat); // behind her
         Children.Add(Face);
-        ToolTip.SetTip(Face, "Verity: click to pet her, drag to throw her, right-click to feed her");
+        ToolTip.SetTip(Face, L10n.T("Verity: click to pet her, drag to throw her, right-click to feed her"));
         Face.PointerPressed += OnPressed;
         Face.PointerMoved += OnMoved;
         Face.PointerReleased += OnReleased;
@@ -96,7 +120,7 @@ internal sealed class VerityLane : Canvas
     {
         bool run = _active && _animate;
         if (run && !_frame.IsEnabled) { _last = DateTime.UtcNow; _frame.Start(); }
-        else if (!run && _frame.IsEnabled) _frame.Stop();
+        else if (!run && _frame.IsEnabled) { _frame.Stop(); _winter?.Clear(); }
     }
 
     void Tick()
@@ -114,6 +138,12 @@ internal sealed class VerityLane : Canvas
         Face.Chewing = _roam.Eating;
         Place();
         PlaceTreat();
+        if (_winter != null && (_pawPrints || _snowball))
+        {
+            _winter.Width = Bounds.Width;
+            _winter.Height = Bounds.Height;
+            _winter.Advance(Math.Max(0, seconds), _roam.X, FloorY, _roam.Lift < 1 && !_roam.Held, _pawPrints, _snowball);
+        }
     }
 
     /// <summary>The stretches of the row no button stands on, with a little room beside each button.</summary>

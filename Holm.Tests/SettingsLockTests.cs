@@ -1,4 +1,5 @@
 using WinNotch;
+using WinNotch.Account;
 using Xunit;
 
 namespace WinNotch.Tests;
@@ -35,5 +36,15 @@ public sealed class SettingsLockTests
     public void Malformed_hashes_never_verify(string? stored)
     {
         Assert.False(SettingsLock.Verify(stored, "anything"));
+    }
+
+    [Fact]
+    public void Settings_lock_stays_local_to_this_computer()
+    {
+        var settings = new AppSettings();
+        Assert.False(settings.SettingsLockEnabled);
+        Assert.Null(settings.SettingsLockHash);
+        Assert.DoesNotContain(nameof(AppSettings.SettingsLockEnabled), SettingsSync.Names);
+        Assert.DoesNotContain(nameof(AppSettings.SettingsLockHash), SettingsSync.Names);
     }
 }

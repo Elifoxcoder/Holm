@@ -19,8 +19,7 @@ class Program
         WinNotch.PrivateStorage.RuntimeDirectoryOwner = Holm.Platform.UnixIdentityPlatform.IsOwnedByCurrentUser;
         // As in the WPF app: Holm --diag writes what it does to diag.log next to the settings.
         // Or always on a computer with a file named diag.on next to the settings (a tester's, a developer's).
-        WinNotch.Diag.Enabled = Array.IndexOf(args, "--diag") >= 0
-            || System.IO.File.Exists(System.IO.Path.Combine(WinNotch.Diag.Folder, "diag.on"));
+        WinNotch.Diag.Enabled = Array.IndexOf(args, "--diag") >= 0 || File.Exists(Path.Combine(WinNotch.Diag.Folder, "diag.on"));
         JustInstalled = Array.IndexOf(args, "--installed") >= 0;
 #if HOLM_WINDOWS
         // When the published single-file HolyNotch.exe is run from Downloads (or any non-install folder),
@@ -28,6 +27,8 @@ class Program
         // registers in Windows Installed Apps, and launches the installed copy.
         if (Holm.Platform.Windows.WindowsSelfInstaller.HandleStartup(args)) return;
 #endif
+        // XDG_RUNTIME_DIR is only trusted when it is a real directory of this user, read from the opened directory.
+        if (OperatingSystem.IsLinux()) WinNotch.SecurityGuards.RuntimeDirectoryOwner = Holm.Platform.UnixIdentityPlatform.IsOwnedByCurrentUser;
         // One Holm at a time, the same way on every system: the first one holds a lock file, a second start finds it
         // taken and wakes the running one before quitting. The lock goes with the process, also when it crashes.
         // Restarting (a new design or install): the old Holm is still letting go of the lock, so wait for it a few seconds.
@@ -41,74 +42,65 @@ class Program
         using var _ = instance;
         if (instance == null)
         {
-#if HOLM_WINDOWS
-            SignalRunningInstance();
-#endif
+            WinNotch.InstanceWake.Signal(WinNotch.Diag.Folder);
             return;
         }
 #if HOLM_WINDOWS
         if (WinNotch.Diag.DevFolder == null && Holm.Platform.Windows.WindowsStoreInstance.IsRunning())
         {
-            WinNotch.Diag.Log("The Microsoft Store copy of Holm is already running.");
+            WinNotch.Diag.Log("The Microsoft Store copy of HolyNotch is already running.");
             return;
         }
-        using var wakeStop = StartWakeListener();
 #endif
+        using var wake = WinNotch.InstanceWake.Listen(WinNotch.Diag.Folder, () => WakeRunningInstance?.Invoke());
+        L10n.Initialize(WinNotch.AppSettings.Load().Language);
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
     }
-
-#if HOLM_WINDOWS
-    const string WakeEventName = @"Local\HolyNotch_Wake";
-
-    static void SignalRunningInstance()
-    {
-        try
-        {
-            using var ev = System.Threading.EventWaitHandle.OpenExisting(WakeEventName);
-            ev.Set();
-        }
-        catch (Exception) { }
-    }
-
-    static IDisposable? StartWakeListener()
-    {
-        try
-        {
-            var ev = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, WakeEventName);
-            var cts = new System.Threading.CancellationTokenSource();
-            var thread = new System.Threading.Thread(() =>
-            {
-                var handles = new System.Threading.WaitHandle[] { ev, cts.Token.WaitHandle };
-                while (!cts.IsCancellationRequested)
-                {
-                    if (System.Threading.WaitHandle.WaitAny(handles) == 0)
-                    {
-                        try { WakeRunningInstance?.Invoke(); } catch (Exception) { }
-                    }
-                }
-            }) { IsBackground = true, Name = "HolyNotch wake" };
-            thread.Start();
-            return new WakeHandle(ev, cts);
-        }
-        catch (Exception) { return null; }
-    }
-
-    sealed class WakeHandle(System.Threading.EventWaitHandle ev, System.Threading.CancellationTokenSource cts) : IDisposable
-    {
-        public void Dispose() { cts.Cancel(); ev.Dispose(); cts.Dispose(); }
-    }
-#endif
 
     static IDisposable? SingleInstance()
     {
         try
         {
-            WinNotch.Diag.EnsureFolder();
+            string folder = WinNotch.Diag.Folder;
+            if (!OperatingSystem.IsWindows())
+            {
+                var dirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                Directory.CreateDirectory(folder, dirMode);
+                TrySetUnixMode(folder, dirMode);
+                // The data folder and what older versions left in it (logs, queues, settings) are for this user alone.
+                WinNotch.SecurityGuards.SecureDataFolder(folder);
+            }
+            else
+            {
+                Directory.CreateDirectory(folder);
+            }
+
+            string lockPath = Path.Combine(folder, "holm-app.lock");
             // Not the WPF app's mutex: on Windows the port runs next to an installed Holm.
-            return WinNotch.PrivateStorage.OpenOrCreatePrivate(Path.Combine(WinNotch.Diag.Folder, "holm-app.lock"), FileAccess.ReadWrite, FileShare.None);
+            if (!OperatingSystem.IsWindows())
+            {
+                var fileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                var stream = new FileStream(lockPath, new FileStreamOptions
+                {
+                    Mode = FileMode.OpenOrCreate,
+                    Access = FileAccess.ReadWrite,
+                    Share = FileShare.None,
+                    UnixCreateMode = fileMode,
+                });
+                TrySetUnixMode(lockPath, fileMode);
+                return stream;
+            }
+            return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
         catch (IOException) { return null; } // held by the running one
         catch (UnauthorizedAccessException) { return new MemoryStream(); } // can't tell: start rather than not at all
+    }
+
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    static void TrySetUnixMode(string path, UnixFileMode mode)
+    {
+        try { File.SetUnixFileMode(path, mode); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
     }
 
     // Avalonia configuration, don't remove; also used by visual designer.

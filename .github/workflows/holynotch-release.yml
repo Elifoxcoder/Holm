@@ -80,7 +80,7 @@ jobs:
           dotnet publish Holm.App -c Release -r $env:RID --self-contained -p:PublishSingleFile=true -p:PublishReadyToRun=true -p:DebugType=none -o out/sc
           New-Item -ItemType Directory -Force assets, pkg | Out-Null
           Copy-Item LICENSE pkg/LICENSE
-          $about = "See https://github.com/$env:GITHUB_REPOSITORY for details. HolyNotch is a fork of Holm by ademerci (MIT License)."
+          $about = "See https://github.com/$env:GITHUB_REPOSITORY for details. HolyNotch is a fork of Holm by ademerci (Apache 2.0 License)."
           if ($env:RID -eq "win-x64") {
             # The updater installs only an exe whose file version is exactly the release's (x.y.z.0) and named HolyNotch.
             $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path out/sc/Holm.App.exe).Path)
@@ -140,7 +140,7 @@ jobs:
             awk -v v="$VERSION" '$0 == "## "v || index($0, "## "v" ") == 1 {on=1; next} on && /^## / {exit} on' CHANGELOG.md
             echo
             echo "---"
-            echo "HolyNotch is a fork of [Holm](https://github.com/ademerci/Holm) by ademerci (MIT License), kept in sync with it."
+            echo "HolyNotch is a fork of [Holm](https://github.com/ademerci/Holm) by ademerci (Apache 2.0 License), kept in sync with it."
           } > notes.md
           cat notes.md
 

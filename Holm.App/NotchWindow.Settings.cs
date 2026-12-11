@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -27,7 +28,7 @@ public sealed partial class NotchWindow
 
     SettingsSwitch[] StartPageSwitches() => new[]
     {
-        Switch("Media controls", "\uE8D6", "Show music and video controls, artwork and track details.", s => s.MediaControls, on =>
+        Switch(L10n.T("Media controls"), "\uE8D6", null, s => s.MediaControls, on =>
         {
             _settings.MediaControls = on;
             _settings.Save();
@@ -37,15 +38,19 @@ public sealed partial class NotchWindow
             ShowSky();
             ApplyState(animate: true);
         }),
-        Switch("Show Focumon", "\uE7FC", "Show your monster and timer in the open toolbar and the closed notch. Requires the Focumon for HolyNotch browser extension.",
+        Switch(L10n.T("Show Focumon"), "\uE7FC", L10n.T("Requires the Focumon for HolyNotch browser extension."),
             s => s.Focumon, SetFocumon),
-        Switch("AI usage", "", "Show Claude and Codex limits and active sessions in the notch.", s => s.AiUsage, on =>
+        Switch(L10n.T("AI usage"), "", L10n.T("Limits and recent activity for supported AI tools."), s => s.AiUsage, on =>
         {
             _settings.AiUsage = on;
             _settings.Save();
             StartAiUsage();
             if (on) _ = RefreshAiUsageAsync();
         }) with { Icon = AiUsageIcon },
+        Switch(L10n.T("Calculator keypad"), "", L10n.T("The calculator as a keypad, as on a phone: a big number over round keys, × before +, and = again repeats the last step. Off, you type the sum."),
+            s => s.CalculatorKeypad, on => SetCalculatorLayout(s => s.CalculatorKeypad = on)),
+        Switch(L10n.T("Scientific calculator"), "", L10n.T("More keys in the calculator: √, x², xʸ, 1/x, π, brackets, sin, cos, tan (in radians), ln, log and n!."),
+            s => s.CalculatorScientific, on => SetCalculatorLayout(s => s.CalculatorScientific = on)),
     };
 
     List<SettingsGroup> SettingsGroups()
@@ -53,77 +58,80 @@ public sealed partial class NotchWindow
         void Save() => _settings.Save();
         var groups = new List<SettingsGroup>
         {
-            new("general", "General", "", Color.FromRgb(0x63, 0x63, 0x66), "How the notch looks and starts", new[]
+            new("general", L10n.T("General"), "", Color.FromRgb(0x63, 0x63, 0x66), "", new[]
             {
-                Switch("Animations", "", "Smooth transitions, the moving equalizer, GIFs and the animated sky.", s => s.Animations,
+                Switch(L10n.T("Animations"), "", null, s => s.Animations,
                     on => { _settings.Animations = on; Save(); ApplyState(animate: false); }),
-                Switch("Bouncy motion", "", "The notch springs open with a little bounce. Off, it glides in without overshooting. How much it bounces: right-click the notch › Customize › Bounce.",
+                Switch(L10n.T("Bouncy motion"), "", L10n.T("Adjust the bounce under Customize › Bounce."),
                     s => s.Bounce, on => { _settings.Bounce = on; Save(); ApplyBounce(); }),
-                Switch("shi lwk jelly", "", "Everything wobbles like jelly. Way too much. Just for fun.",
+                Switch("shi lwk jelly", "", L10n.T("Adds a jelly wobble."),
                     s => s.Jelly, on => { _settings.Jelly = on; Save(); ApplyBounce(); }) with { Secret = "jelly" },
-                Switch("Verity", "", "Verity lives in your notch, at the top of the open notch. Click her to pet her, drag to throw her, right-click to feed her. She dances to music, sleeps at night and gets hungry without treats.",
+                Switch("Verity", "", L10n.T("Click to pet, drag to throw, right-click to feed."),
                     s => s.ShowVerity, SwitchVerity),
-                Switch("Verity in the closed notch", "", "Verity also sits small beside the closed notch, while it rests or plays music.",
+                Switch(L10n.T("Verity in the closed notch"), "", null,
                     s => s.VerityInClosedNotch, on => { _settings.VerityInClosedNotch = on; Save(); ApplyState(animate: true); }),
-                Switch("Equalizer follows the music", "", "The equalizer bars move with the music that plays. Only the loudness is read, nothing is recorded.",
+                Switch(L10n.T("Equalizer follows the music"), "", L10n.T("Reads volume without recording audio."),
                     s => s.ReactiveEqualizer, on => { _settings.ReactiveEqualizer = on; Save(); UpdateEqualizer(); }),
-                Switch("Synced Lyrics (Apple Music style)", "\uEC4F", "Shows real time-synced lyrics (LRC timestamps via LRCLIB) in the open music player when available. Off by default.",
+                Switch(L10n.T("Synced lyrics"), "\uEC4F", L10n.T("Shows time-synced lyrics in the open player when available. Sends the current track title and artist to lrclib.net."),
                     s => s.Lyrics, SetLyrics),
-                Switch("Drag notch position", "\uE7C2", "Drag the notch by its top edge to move it left or right. Its position is remembered, even with dragging off.",
-                    s => s.Draggable, on => { FinishPositionDrag(); _settings.Draggable = on; Save(); }, "Reset Position", ResetNotchPosition),
-                Switch("Minimize when idle", "\uE921", "The notch shrinks to a small pill while nothing is going on.", s => s.MiniIdle,
+                Switch(L10n.T("Drag notch position"), "\uE7C2", L10n.T("Drag the top edge left or right."),
+                    s => s.Draggable, on => { FinishPositionDrag(); _settings.Draggable = on; Save(); }, L10n.T("Reset Position"), ResetNotchPosition),
+                Switch(L10n.T("Minimize when idle"), "\uE921", null, s => s.MiniIdle,
                     on => { _settings.MiniIdle = on; Save(); ApplyState(animate: true); }),
-                Switch("AI usage rings", "", "A ring at each end of the closed notch shows the usage at a glance. Hover a ring to open the AI page. Requires AI usage under Settings › Start page.",
+                Switch(L10n.T("AI usage rings"), "", L10n.T("Requires AI usage on the Start page."),
                     s => s.AiRings, on => { _settings.AiRings = on; Save(); ApplyState(animate: true); }) with { Icon = AiUsageIcon },
                 // Not a setting of the file: the system's own sign-in list, so its default is "off".
-                new SettingsSwitch(OperatingSystem.IsWindows() ? "Start with Windows" : "Start at sign-in", "",
-                    OperatingSystem.IsWindows() ? "HolyNotch starts when you sign in to Windows." : "HolyNotch starts when you sign in.", () => _autostart.IsEnabled,
+                new SettingsSwitch(OperatingSystem.IsWindows() ? L10n.T("Start with Windows") : L10n.T("Start at sign-in"), "",
+                    OperatingSystem.IsWindows() ? L10n.T("HolyNotch starts when you sign in to Windows.") : L10n.T("HolyNotch starts when you sign in."), () => _autostart.IsEnabled,
                     on => _autostart.Set(on), false),
-                Switch("Keyboard shortcut opens and closes the notch", "\uE765",
-                    $"Press {Shortcut} anywhere to open the notch, and again to close it. Other apps don't get {Shortcut} while this is on. Change picks another one.",
-                    s => s.HotKey, SetHotKey, "Change\u2026", ChangeShortcut),
-                Switch("Hide the notch", "\uE765",
-                    $"The notch stays out of sight, its pop-outs too, and the mouse doesn't open it. Only the shortcut ({Shortcut}) shows it, and hides it again. Off by default.",
+                Switch(L10n.T("Keyboard shortcut opens and closes the notch"), "\uE765",
+                    L10n.Format("Press {0} anywhere to open or close the notch. Reserves {0} across all apps.", Shortcut),
+                    s => s.HotKey, SetHotKey, L10n.T("Change…"), ChangeShortcut),
+                Switch(L10n.T("Hide the notch"), "\uE8F8",
+                    L10n.Format("Hides the notch and its pop-outs until you press {0}.", Shortcut),
                     s => s.HideNotch, SetHideNotch),
-                Switch("Minimize over browser tabs", "\uE774", "While a maximized browser is in front on the notch's screen, the notch shrinks to a small pill so the tabs under it can be clicked. Hover over or click the pill to open HolyNotch. Off by default.",
+                Switch(L10n.T("Minimize over browser tabs"), "\uE774", L10n.T("Keeps tabs clickable in maximized browsers."),
                     s => s.HideOverBrowsers, on => { _settings.HideOverBrowsers = on; Save(); WatchFullscreen(); }),
             }),
-            new("popouts", "Pop-outs", "\uEA8F", Color.FromRgb(0xFF, 0x9F, 0x0A), "What pops out of the notch when it happens", PopoutSwitches()),
-            new("privacy", "Calls and privacy", "\uE72E", Color.FromRgb(0x34, 0xC7, 0x59), "Calls, the microphone and camera, and your clipboard", new[]
+            WinterSettings(),
+            new("popouts", L10n.T("Pop-outs"), "\uEA8F", Color.FromRgb(0xFF, 0x9F, 0x0A), "", PopoutSwitches()),
+            new("privacy", L10n.T("Calls and privacy"), "\uE72E", Color.FromRgb(0x34, 0xC7, 0x59), "", new[]
             {
-                Switch("Calls", "\uE717", "Shows a call with its time and a mute button.", s => s.Calls, SetCalls),
-                Switch("Pause music during calls", "\uE769", "Music pauses when a call starts and plays on after.", s => s.PauseForCalls, SetPauseForCalls),
-                Switch("Microphone and camera dot", "\uE720", "A dot beside the notch while an app uses the microphone or camera.", s => s.Privacy, SetPrivacy),
-                Switch("Dictation with Handy", "\uE720", "Dictate with Handy, free and offline: the notch shows when it listens" + (OperatingSystem.IsWindows() ? ", and Handy's own overlay stays out of sight" : "") + ". HolyNotch finds Handy or offers to install it.",
+                Switch(L10n.T("Calls"), "\uE717", L10n.T("Shows call duration and a mute button."), s => s.Calls, SetCalls),
+                Switch(L10n.T("Pause music during calls"), "\uE769", L10n.T("Resumes playback after the call."), s => s.PauseForCalls, SetPauseForCalls),
+                Switch(L10n.T("Microphone and camera dot"), "\uE720", L10n.T("Lights up while either sensor is in use."), s => s.Privacy, SetPrivacy),
+                Switch(L10n.T("Dictation with Handy"), "\uE720", L10n.T("Shows when Handy listens. Works offline."),
                     s => s.Dictation, SetDictation),
-                Switch("VPN indicator", "\uE72E", "A small lock while a VPN is connected.", s => s.Vpn, SetVpn),
-                Switch("Record clipboard history", "", "Keep up to 20 copied texts and pictures for this session. Turning this off clears the history.", s => s.ClipboardHistory, SetClipboardHistory),
-                Switch("Clear copied passwords after 30 s", "\uE8D7", "Copied passwords leave the clipboard after 30 seconds. Copied texts stay in memory; copied pictures wait in your temp folder until the list is cleared or HolyNotch restarts. Passwords marked private by password managers are never read.",
+                Switch(L10n.T("VPN indicator"), "\uE72E", null, s => s.Vpn, SetVpn),
+                Switch(L10n.T("Record clipboard history"), "", L10n.T("Stores 20 recent items. Switching off clears them."), s => s.ClipboardHistory, SetClipboardHistory),
+                Switch(L10n.T("Clear copied passwords after 30 s"), "\uE8D7", L10n.T("Private clipboard entries are skipped. Pictures stay in temp storage until cleared or HolyNotch restarts."),
                     s => s.ClearPasswords, SetClearPasswords),
+                Switch(L10n.T("Authenticator (2FA)"), TotpGlyph, L10n.T("2FA codes in the open notch and clipboard offer for copied 2FA keys. Stored encrypted on this computer."),
+                    s => s.Totp, SetTotp),
             }),
-            new("beam", "Beam", "\uE724", Color.FromRgb(0x0A, 0x84, 0xFF), "Sending files to friends, people nearby and your phone", new[]
+            new("beam", "Beam", "\uE724", Color.FromRgb(0x0A, 0x84, 0xFF), L10n.T("Share with friends, nearby devices or your phone."), new[]
             {
-                Switch("Beam (drop files on the notch)", "\uE724", "Drop files on the notch to send them. Also needed for friends and chat. HolyNotch looks at copied text for friend and file codes; nothing of it is kept or sent.",
+                Switch(L10n.T("Beam (drop files on the notch)"), "\uE724", L10n.T("Enables friends and chat. Checks the clipboard for codes only, without saving or sending its contents."),
                     s => s.Beam, SetBeam),
-                Switch("Beam in the tool bar", "", "A Beam button in the open notch's tool bar: drag files in to send them, or receive from your phone or with a code. Also under Settings › Start page.",
+                Switch(L10n.T("Beam in the tool bar"), "", null,
                     s => !HomeLayout.Read(s).IsToolHidden(HomeLayout.Beam), on =>
                     {
                         HomeLayout.Read(_settings).HideTool(HomeLayout.Beam, !on).Write(_settings);
                         Save();
                         ApplyHomeLayout();
                     }),
-                Switch("Send folders as ZIP", "\uE8B7", "Folders are packed as a ZIP before they're sent.", s => s.SendFolders, on => { _settings.SendFolders = on; Save(); }),
-                Switch("Send later when a friend is offline", "\uE823", "Files for an offline friend wait and go once they're back.", s => s.SendLater, SetSendLater),
+                Switch(L10n.T("Send folders as ZIP"), "\uE8B7", null, s => s.SendFolders, on => { _settings.SendFolders = on; Save(); }),
+                Switch(L10n.T("Send later when a friend is offline"), "\uE823", null, s => s.SendLater, SetSendLater),
             }),
-            new("friends", "Friends", "\uE716", Color.FromRgb(0xFF, 0x37, 0x5F), "Chat and what your friends see", new[]
+            new("friends", L10n.T("Friends"), "\uE716", Color.FromRgb(0xFF, 0x37, 0x5F), "", new[]
             {
-                Switch("Share my activity", "\uE716", "Friends see what you're doing: the song, a call, the game you play, a timer. Only friends, sealed like every note.",
+                Switch(L10n.T("Share my activity"), "\uE716", L10n.T("Shares music, games, calls and timers with friends."),
                     s => s.ShareActivity, SetShareActivity),
-                Switch("Chat pop-outs", "\uE8BD", "A friend's message pops out of the notch with Reply. It's in Chat either way.", s => s.ChatPopups, on => { _settings.ChatPopups = on; Save(); }),
-                Switch("Waves from friends", "\uE716", "Show a pop-out when a friend waves at you.", s => s.Waves, on => { _settings.Waves = on; Save(); }),
-                Switch("Achievement pop-outs", "\uE734", "A trophy pops out of the notch when you unlock an achievement.", s => s.AchievementPopups, on => { _settings.AchievementPopups = on; Save(); }),
+                Switch(L10n.T("Chat pop-outs"), "\uE8BD", null, s => s.ChatPopups, on => { _settings.ChatPopups = on; Save(); }),
+                Switch(L10n.T("Waves from friends"), "\uE716", null, s => s.Waves, on => { _settings.Waves = on; Save(); }),
+                Switch(L10n.T("Achievement pop-outs"), "\uE734", null, s => s.AchievementPopups, on => { _settings.AchievementPopups = on; Save(); }),
             }),
-            new("weather", "Weather", "\uE706", Color.FromRgb(0x32, 0xAD, 0xE6), "The weather in the notch", WeatherSwitches()),
+            new("weather", L10n.T("Weather"), "\uE706", Color.FromRgb(0x32, 0xAD, 0xE6), "", WeatherSwitches()),
         };
         return groups;
     }
@@ -137,6 +145,8 @@ public sealed partial class NotchWindow
         CloseFromInside();
         if (_settingsWindow != null)
         {
+            if (_settingsWindow.WindowState == WindowState.Minimized)
+                _settingsWindow.WindowState = WindowState.Normal;
             _settingsWindow.Navigate(page);
             _settingsWindow.Activate();
             return;
@@ -149,19 +159,17 @@ public sealed partial class NotchWindow
         _settingsWindow = new SettingsWindow(_platform, SettingsGroups(), versionLabel, () => _settings.Animations, HubPages(), page,
             new ProfileEditor(FriendsService.AccountName(), CurrentProfile, ApplyProfile, AvatarColors, AvatarColor),
             () => MeCard(CurrentProfile()),
-            new[] { new HubPage(StartPage.Key, "\uE8A9", "Start page", "What the open notch shows, and where", BuildStartPage),
-                new HubPage("phone", CellPhoneGlyph, "Phone", "Your linked phone and devices", BuildPhoneSettingsPage),
-                new HubPage("design", "\uE790", "Design", "How HolyNotch looks: the design, its accent colour, your own designs", DesignPage),
-                new HubPage("lock", LockGlyph, "Settings lock", "Protect HolyNotch Settings with a password", BuildSettingsLockPage),
-                new HubPage("updates", "\uE896", "Updates", "New versions of HolyNotch", UpdatesPage) },
-            new[]
-            {
-                new HubPage("totp", TotpGlyph, "Authenticator", "TOTP 2FA codes, screen QR scanner, and phone sync", BuildTotpSettingsPage),
+            new[] { new HubPage(StartPage.Key, "\uE8A9", L10n.T("Start page"), L10n.T("Arrange sections and tools."), BuildStartPage),
+                new HubPage("language", "", L10n.T("Language"), L10n.T("The language HolyNotch speaks."), LanguagePage, Top: true),
+                new HubPage("phone", CellPhoneGlyph, L10n.T("Phone"), L10n.T("Your linked phone and devices"), BuildPhoneSettingsPage),
+                new HubPage("design", "", L10n.T("Design"), L10n.T("Theme and accent colour."), DesignPage),
+                new HubPage("lock", LockGlyph, L10n.T("Settings lock"), L10n.T("Protect HolyNotch Settings with a password"), BuildSettingsLockPage),
+                new HubPage("updates", "\uE896", L10n.T("Updates"), L10n.T("New versions of HolyNotch"), UpdatesPage) },
+            new[] { new HubPage("totp", TotpGlyph, L10n.T("Authenticator"), L10n.T("Two-factor codes, screen QR scanner and backup import"), BuildTotpSettingsPage),
                 new HubPage("extranet", ExtranetGlyph, "Extranet", "Arbeitszeit-Übersicht (extranet.bbcag.ch) und Ausbadge-Benachrichtigung", BuildExtranetSettingsPage),
                 new HubPage("duties", DutiesGlyph, "Ämtli", "Fenster öffnen & Essraum putzen (Dienstplan + Benachrichtigung)", BuildDutiesSettingsPage),
-                new HubPage("experimental", "\uE9D9", "Experimental", "Holm Bridge: mit originalen Holm-Nutzern chatten", BuildExperimentalPage),
-                new HubPage("network", "\uE701", "Wi-Fi", "Speed test and connection details", () => new NetworkPage(CurrentLink, TrySetClipboardAsync)),
-            },
+                new HubPage("network", "\uE701", "Wi-Fi", L10n.T("Speed test and connection details"), () => new NetworkPage(CurrentLink, TrySetClipboardAsync)),
+                new HubPage("color", EyedropperGlyph, L10n.T("Color picker"), L10n.T("Pick a color from the screen and copy its hex code"), BuildColorPickerPage) },
             BuildAccountPage,
             _settings.SettingsLockEnabled && !string.IsNullOrEmpty(_settings.SettingsLockHash)
                 ? pw => SettingsLock.Verify(_settings.SettingsLockHash, pw)
@@ -171,6 +179,7 @@ public sealed partial class NotchWindow
         _settingsWindow.Closed += (_, _) => { _settingsWindow = null; GifCache.ReleaseDecoded(); UpdateStreamMask(); HandMemoryBackSoon(); };
         _settingsWindow.Opened += (_, _) => KeepOutOfStream();
         _settingsWindow.Show();
+        UpdateWinter();
         _settingsWindow.Activate();
     }
 
@@ -178,33 +187,31 @@ public sealed partial class NotchWindow
     {
         var list = new List<SettingsSwitch>
         {
-            Switch(MutePopOutsLabel, "\uE74F", "Hide message and notification pop-outs. Unread counts still appear.", s => s.MutePopOuts, SetMutePopOuts),
-            Switch("Downloads", "\uE896", "A finished download pops out with Open and Show.", s => s.Downloads, SetDownloads),
-            Switch("Screenshots", "\uE722", "A new screenshot pops out with Send and Shelf.", s => s.Screenshots, SetScreenshots),
-            Switch("Copy text from screenshots", "\uE8D2", OperatingSystem.IsWindows() ? "Read the text in a screenshot with Windows' own OCR." : "Read the text in a screenshot with tesseract, on this computer.",
+            Switch(MutePopOutsLabel, "\uE74F", L10n.T("Unread counts stay visible."), s => s.MutePopOuts, SetMutePopOuts),
+            Switch(L10n.T("Downloads"), "\uE896", null, s => s.Downloads, SetDownloads),
+            Switch(L10n.T("Screenshots"), "\uE722", null, s => s.Screenshots, SetScreenshots),
+            Switch(L10n.T("Copy text from screenshots"), "\uE8D2", OperatingSystem.IsWindows() ? L10n.T("Uses Windows OCR.") : L10n.T("Requires Tesseract."),
                 s => s.ScreenshotText, on => { _settings.ScreenshotText = on; Save(); }),
-            Switch("Caps Lock hint", "\uE765", "The notch says when Caps Lock goes on or off.", s => s.CapsLock, SetCapsLock),
-            Switch("All notifications in the notch", "\uE7E7", OperatingSystem.IsWindows()
-                    ? "Every app's notification pops out at the top in the notch, not only messages. Turn on Do not disturb in Windows to keep its own banners away; they still reach HolyNotch."
-                    : "Every app's notification pops out at the top in the notch, not only messages. Turn on Do not disturb in your desktop to keep its own banners away; they still reach HolyNotch.",
+            Switch(L10n.T("Caps Lock hint"), "\uE765", null, s => s.CapsLock, SetCapsLock),
+            Switch(L10n.T("All notifications in the notch"), "\uE7E7", L10n.T("Use Do Not Disturb to hide duplicate system banners."),
                 s => s.AllNotifications, SetAllNotifications),
-            Switch("Codes from your phone", "", "A login or verification code that arrives on your phone pops out here with Copy. Copied, it isn't kept and leaves the clipboard after a minute.",
+            Switch(L10n.T("Codes from your phone"), "", L10n.T("A login or verification code that arrives on your phone pops out here with Copy. Copied, it isn't kept and leaves the clipboard after a minute."),
                 s => s.PhoneCodes, on => { _settings.PhoneCodes = on; Save(); }),
-            Switch("Teams notifications", "", "With all notifications on: Microsoft Teams' notifications pop out too. Off, Teams stays quiet in the notch.",
+            Switch(L10n.T("Teams notifications"), "\uE74F", L10n.T("Requires all notifications. Off mutes Microsoft Teams in the notch."),
                 s => s.TeamsPopups, on => { _settings.TeamsPopups = on; Save(); }),
-            Switch("Spotify notifications", "\uE8D6", "With all notifications on: Spotify notifications pop out too. Off by default so track changes don't pop out.",
+            Switch(L10n.T("Spotify notifications"), "\uE8D6", L10n.T("Requires all notifications. Off by default so track changes don't pop out."),
                 s => s.SpotifyPopups, on => { _settings.SpotifyPopups = on; Save(); }),
-            Switch("Messages in closed notch", "\uE8BD", "Show unread messenger badges (WhatsApp, Discord, …) on the minimized notch. Turn off to only see them when the notch is open.",
+            Switch(L10n.T("Messages in closed notch"), "\uE8BD", L10n.T("Show unread messenger badges on the closed notch. Off shows them only when open."),
                 s => s.ClosedNotchMessages, on => { _settings.ClosedNotchMessages = on; Save(); RefreshMessages(); ApplyState(animate: true); }),
         };
         if (_mediaKeys.IsSupported)
-            list.Add(Switch("Volume and media only in the notch", "\uE995", "HolyNotch takes the volume and media keys and changes the volume or track itself, so Windows' own pop-up doesn't show and the notch does. Brightness keys stay with Windows.",
+            list.Add(Switch(L10n.T("Volume and media only in the notch"), "\uE995", L10n.T("Replaces Windows volume and media pop-ups."),
                 s => s.NotchOnlyPopups, SetNotchOnlyPopups));
         list.AddRange(new[]
         {
-            Switch("Low disk space warning", "\uEDA2", "One warning when the system drive runs low.", s => s.DiskWarning, SetDiskWarning),
-            Switch("USB drives", "\uE88E", "USB sticks pop out with Open and Eject.", s => s.UsbDrives, SetUsbDrives),
-            Switch("Internet connection lost", "\uE701", "Says when the internet drops and when it's back.", s => s.Connectivity, SetConnectivity),
+            Switch(L10n.T("Low disk space warning"), "\uEDA2", null, s => s.DiskWarning, SetDiskWarning),
+            Switch(L10n.T("USB drives"), "\uE88E", L10n.T("Open or eject a connected drive."), s => s.UsbDrives, SetUsbDrives),
+            Switch(L10n.T("Internet connection lost"), "\uE701", null, s => s.Connectivity, SetConnectivity),
         });
         return list;
         void Save() => _settings.Save();
@@ -214,9 +221,9 @@ public sealed partial class NotchWindow
     {
         var list = new List<SettingsSwitch>();
         if (_location.IsSupported)
-            list.Add(Switch("Set up weather using approximate location", "\uE81D", "Uses Windows location once if no city is set. Coordinates are rounded and sent only to Open-Meteo for the forecast; no IP lookup.",
+            list.Add(Switch(L10n.T("Set up weather using approximate location"), "\uE81D", L10n.T("If no city is set, sends rounded coordinates to Open-Meteo once."),
                 s => s.WeatherAutoLocation, SetWeatherAutoLocation));
-        list.Add(Switch("Sky colours", "\uE790", "With nothing playing, the open notch glows in the colours of the time of day and the weather. Off, it stays plain black.",
+        list.Add(Switch(L10n.T("Sky colours"), "\uE790", L10n.T("Matches the time and weather when music is idle."),
             s => s.SkyColors, SetSkyColors));
         return list;
     }
@@ -273,7 +280,7 @@ public sealed partial class NotchWindow
         menu.IsEnabled = _settings.Bounce;
         foreach (var (name, level) in BounceLevels)
         {
-            var item = new MenuItem { Header = name, ToggleType = MenuItemToggleType.Radio, IsChecked = Math.Abs(_settings.BounceLevel - level) < 0.01 };
+            var item = new MenuItem { Header = L10n.T(name), ToggleType = MenuItemToggleType.Radio, IsChecked = Math.Abs(_settings.BounceLevel - level) < 0.01 };
             item.Click += (_, _) =>
             {
                 _settings.BounceLevel = level;
@@ -314,7 +321,7 @@ public sealed partial class NotchWindow
             _verify = verify;
             _setPassword = setPassword;
             _disable = disable;
-            Child = new ScrollViewer { Content = _body, Padding = new Thickness(0, 0, 12, 16) };
+            Child = HubTheme.Scroller(_body);
             Refresh();
         }
 
@@ -325,35 +332,32 @@ public sealed partial class NotchWindow
 
             _body.Children.Add(new TextBlock
             {
-                Text = "Settings lock",
-                FontSize = 20, FontWeight = FontWeight.SemiBold, Foreground = Look.Ink,
-            });
-            _body.Children.Add(new TextBlock
-            {
-                Text = "Require a password each time HolyNotch Settings is opened on this computer (off by default).",
+                Text = L10n.T("Require a password each time HolyNotch Settings is opened on this computer (off by default). This locks the Settings window only; it does not encrypt settings.json on disk."),
                 FontSize = 13, Foreground = HubTheme.Dim, TextWrapping = TextWrapping.Wrap,
             });
 
             if (!string.IsNullOrEmpty(notice))
-                _body.Children.Add(new TextBlock { Text = notice, FontSize = 13, Foreground = HubTheme.Green });
+                _body.Children.Add(new TextBlock { Text = notice, FontSize = 13, Foreground = HubTheme.Green, TextWrapping = TextWrapping.Wrap });
 
             if (!enabled)
             {
                 var stack = new StackPanel { Spacing = 10 };
-                stack.Children.Add(new TextBlock { Text = "Status: Off", FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Dim });
-                var pw1 = HubTheme.Field("New password"); pw1.PasswordChar = '•';
-                var pw2 = HubTheme.Field("Confirm password"); pw2.PasswordChar = '•';
-                var err = new TextBlock { FontSize = 12, Foreground = HubTheme.Red, IsVisible = false };
-                var enableBtn = HubTheme.Action("Enable password lock", primary: true);
-                enableBtn.HorizontalAlignment = HorizontalAlignment.Left;
-                enableBtn.Click += (_, _) =>
+                stack.Children.Add(new TextBlock { Text = L10n.T("Status: Off"), FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Dim });
+                var pw1 = HubTheme.Field(L10n.T("New password")); pw1.PasswordChar = '•';
+                var pw2 = HubTheme.Field(L10n.T("Confirm password")); pw2.PasswordChar = '•';
+                var err = new TextBlock { FontSize = 12, Foreground = HubTheme.Red, IsVisible = false, TextWrapping = TextWrapping.Wrap };
+                void Enable()
                 {
                     string a = pw1.Text ?? "", b = pw2.Text ?? "";
-                    if (a.Length < 4) { err.Text = "Use at least 4 characters."; err.IsVisible = true; return; }
-                    if (a != b) { err.Text = "Passwords do not match."; err.IsVisible = true; return; }
+                    if (a.Length < 4) { err.Text = L10n.T("Use at least 4 characters."); err.IsVisible = true; return; }
+                    if (a != b) { err.Text = L10n.T("Passwords do not match."); err.IsVisible = true; return; }
                     _setPassword(a);
-                    Refresh("Settings lock enabled. It will ask for your password next time you open Settings.");
-                };
+                    Refresh(L10n.T("Settings lock enabled. It will ask for your password next time you open Settings."));
+                }
+                pw2.KeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Enable(); } };
+                var enableBtn = HubTheme.Action(L10n.T("Enable password lock"), primary: true);
+                enableBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                enableBtn.Click += (_, _) => Enable();
                 stack.Children.Add(pw1);
                 stack.Children.Add(pw2);
                 stack.Children.Add(err);
@@ -362,30 +366,31 @@ public sealed partial class NotchWindow
             }
             else
             {
-                // Change password card
                 var changeStack = new StackPanel { Spacing = 10 };
-                changeStack.Children.Add(new TextBlock { Text = "Status: Locked with password", FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Green });
-                var curPw = HubTheme.Field("Current password"); curPw.PasswordChar = '•';
-                var newPw1 = HubTheme.Field("New password"); newPw1.PasswordChar = '•';
-                var newPw2 = HubTheme.Field("Confirm new password"); newPw2.PasswordChar = '•';
-                var err = new TextBlock { FontSize = 12, Foreground = HubTheme.Red, IsVisible = false };
+                changeStack.Children.Add(new TextBlock { Text = L10n.T("Status: Locked with password"), FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Green });
+                var curPw = HubTheme.Field(L10n.T("Current password")); curPw.PasswordChar = '•';
+                var newPw1 = HubTheme.Field(L10n.T("New password")); newPw1.PasswordChar = '•';
+                var newPw2 = HubTheme.Field(L10n.T("Confirm new password")); newPw2.PasswordChar = '•';
+                var err = new TextBlock { FontSize = 12, Foreground = HubTheme.Red, IsVisible = false, TextWrapping = TextWrapping.Wrap };
                 var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                var updateBtn = HubTheme.Action("Change password", primary: true);
-                updateBtn.Click += (_, _) =>
+                void Change()
                 {
-                    if (!_verify(curPw.Text ?? "")) { err.Text = "Current password is incorrect."; err.IsVisible = true; return; }
+                    if (!_verify(curPw.Text ?? "")) { err.Text = L10n.T("Current password is incorrect."); err.IsVisible = true; return; }
                     string a = newPw1.Text ?? "", b = newPw2.Text ?? "";
-                    if (a.Length < 4) { err.Text = "Use at least 4 characters."; err.IsVisible = true; return; }
-                    if (a != b) { err.Text = "New passwords do not match."; err.IsVisible = true; return; }
+                    if (a.Length < 4) { err.Text = L10n.T("Use at least 4 characters."); err.IsVisible = true; return; }
+                    if (a != b) { err.Text = L10n.T("New passwords do not match."); err.IsVisible = true; return; }
                     _setPassword(a);
-                    Refresh("Password updated.");
-                };
-                var disableBtn = HubTheme.Action("Disable lock", primary: false);
+                    Refresh(L10n.T("Password updated."));
+                }
+                newPw2.KeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Change(); } };
+                var updateBtn = HubTheme.Action(L10n.T("Change password"), primary: true);
+                updateBtn.Click += (_, _) => Change();
+                var disableBtn = HubTheme.Action(L10n.T("Disable lock"), primary: false);
                 disableBtn.Click += (_, _) =>
                 {
-                    if (!_verify(curPw.Text ?? "")) { err.Text = "Enter your current password to disable the lock."; err.IsVisible = true; return; }
+                    if (!_verify(curPw.Text ?? "")) { err.Text = L10n.T("Enter your current password to disable the lock."); err.IsVisible = true; return; }
                     _disable();
-                    Refresh("Settings lock disabled.");
+                    Refresh(L10n.T("Settings lock disabled."));
                 };
                 btns.Children.Add(updateBtn);
                 btns.Children.Add(disableBtn);
@@ -403,7 +408,7 @@ public sealed partial class NotchWindow
             Background = HubTheme.Card,
             BorderBrush = HubTheme.Edge,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
+            CornerRadius = new CornerRadius(HubTheme.Round(12)),
             Padding = new Thickness(14),
             Child = child,
         };

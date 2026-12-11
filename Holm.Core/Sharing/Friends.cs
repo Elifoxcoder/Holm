@@ -132,6 +132,11 @@ public sealed class FriendIdentity : IDisposable
     /// <summary>Whether this inbox server (null: <see cref="DefaultServer"/>) is one HolyNotch no longer uses.</summary>
     public static bool IsRetired(string? server)
         => TryNormalizeServer(server, out string normalized) && RetiredServers.Contains(normalized);
+
+    /// <summary>Client marker header sent by HolyNotch to its server.</summary>
+    public const string ClientHeaderName = "X-Holm-Client";
+    /// <summary>"holynotch/2.9.1": optional version marker sent to the inbox server.</summary>
+    public static readonly string ClientHeaderValue = "holynotch/" + (System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version is { Major: > 0 } v ? v.ToString(3) : "2");
     const string CodePrefix = "WNF1.";
     static readonly Regex CodeInText = new(@"WNF1\.[A-Za-z0-9_-]{40,2000}");
 
@@ -141,6 +146,11 @@ public sealed class FriendIdentity : IDisposable
     public string Server { get; }
     public ECDiffieHellman Key { get; }
     public string PublicKey { get; }
+    /// <summary>
+    /// Deterministic 256-bit base64url read token derived from the private scalar and inbox topic, used to authenticate
+    /// <c>GET /&lt;topic&gt;/ws</c> on Holm's relay (<c>X-Holm-Read-Token</c>, HOLM-SEC-004).
+    /// </summary>
+    public string RelayReadToken { get; }
 
     public FriendIdentity(string name, string topic, string? server, ECDiffieHellman key)
     {
@@ -149,15 +159,40 @@ public sealed class FriendIdentity : IDisposable
         Server = NormalizeServer(server);
         Key = key;
         PublicKey = Base64Url(key.ExportSubjectPublicKeyInfo());
+        RelayReadToken = ComputeRelayReadToken(key, topic);
     }
 
-    /// <summary>A new inbox (130 random bits, so nobody can guess it) and a new key pair.</summary>
-    public static FriendIdentity Create(string name, string? server)
+    /// <summary>
+    /// An inbox named after its token (<see cref="InboxFor"/>, Holm 2.4.2+) uses the v2 token, which the relay can check
+    /// against the name, so nobody can claim the inbox first. Older inboxes keep the v1 token they are bound to.
+    /// </summary>
+    static string ComputeRelayReadToken(ECDiffieHellman key, string topic)
+    {
+        string v2 = Mac(key, "Holm relay read v2");
+        return InboxFor(v2) == topic ? v2 : Mac(key, "Holm relay read v1\0" + topic);
+    }
+
+    static string Mac(ECDiffieHellman key, string label)
+    {
+        var p = key.ExportParameters(includePrivateParameters: true);
+        try { return Base64Url(HMACSHA256.HashData(p.D!, Encoding.UTF8.GetBytes(label))); }
+        finally { if (p.D != null) CryptographicOperations.ZeroMemory(p.D); }
+    }
+
+    /// <summary>The inbox a read token owns: "wnf-" and 26 letters from its SHA-256, as relay/src/notes.js checks it.</summary>
+    internal static string InboxFor(string readToken)
     {
         const string alphabet = "abcdefghijklmnopqrstuvwxyz234567";
         var topic = new StringBuilder("wnf-");
-        foreach (byte b in RandomNumberGenerator.GetBytes(26)) topic.Append(alphabet[b & 31]);
-        return new FriendIdentity(name, topic.ToString(), server, ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256));
+        foreach (byte b in SHA256.HashData(Encoding.UTF8.GetBytes(readToken)).AsSpan(0, 26)) topic.Append(alphabet[b & 31]);
+        return topic.ToString();
+    }
+
+    /// <summary>A new key pair and its inbox, named after its read token (130 bits of a hash, so nobody can guess it).</summary>
+    public static FriendIdentity Create(string name, string? server)
+    {
+        var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        return new FriendIdentity(name, InboxFor(Mac(key, "Holm relay read v2")), server, key);
     }
 
     public FriendIdentity WithName(string name) => new(name, Topic, Server, Key);
@@ -179,7 +214,7 @@ public sealed class FriendIdentity : IDisposable
         {
             if (uri.Scheme is not ("https" or "http")) return false;
         }
-        else if (uri.Scheme != "https" || !NetSecurity.IsPublicHost(uri.Host)) return false;
+        else if (uri.Scheme != "https" || !NetSecurity.IsPublicHost(uri.Host) || !SecurityGuards.IsSafePublicHttpsUri(candidate, allowLoopbackWhenTesting: false)) return false;
         normalized = candidate;
         return true;
     }
@@ -289,12 +324,12 @@ public sealed class FriendIdentity : IDisposable
 /// <param name="MessageId">For <see cref="FriendNoteKind.Chat"/>: the message's id, so a repeat isn't shown twice. For
 /// <see cref="FriendNoteKind.Reaction"/>: the message reacted to.</param>
 /// <param name="Gif">For <see cref="FriendNoteKind.Chat"/>: the message is this GIF (<paramref name="Text"/> holds the link too).</param>
-/// <param name="NoteId">Authenticated replay id inside the sealed payload. Older notes have none and use their sealed-text hash.</param>
+/// <param name="Nonce">Authenticated replay id inside the sealed payload. Older notes have none and use their sealed-text hash.</param>
 public sealed record FriendNote(FriendNoteKind Kind, string From, long Sent, byte[]? Secret = null, string? Code = null,
                                 string? RequestId = null, bool? Accepted = null, FriendProfile? Profile = null,
                                 string? Text = null, string? MessageId = null, FriendActivity? Activity = null, int? Trophies = null,
                                 string? Gif = null, string? Invite = null, string? Device = null, string? ForDevice = null, bool? Query = null,
-                                PhoneStatus? Phone = null, string? NoteId = null, bool? IsPhone = null, string? GroupId = null);
+                                PhoneStatus? Phone = null, string? Nonce = null, bool? IsPhone = null, string? GroupId = null);
 
 /// <summary>
 /// What a friend is doing, as their notch shows it to friends who ask: listening to music, in a call, playing a game,
@@ -346,7 +381,7 @@ public enum FriendNoteKind
     /// <summary>A reaction to a chat message (an emoji in <c>Text</c>, none to take it away). Holm before 1.9.2 leaves it unopened.</summary>
     Reaction,
     /// <summary>
-    /// "This device of yours is running": another Holm (a PC or the phone app) signed in to the same account, so with the
+    /// "This device of yours is running": another Holm PC signed in to the same account, so with the
     /// same identity, says its name and id in our own inbox. With <c>Query</c> it asks the others to say theirs. Holm
     /// before 2.3 leaves it unopened.
     /// </summary>
@@ -358,11 +393,11 @@ public enum FriendNoteKind
     Phone,
     /// <summary>Live clipboard text synced between devices of the same account (non-private text only, not stored offline).</summary>
     Clipboard,
-    /// <summary>Creates or updates an E2E-encrypted group chat and distributes its symmetric group key.</summary>
+    /// <summary>A part of a group chat's member list (<see cref="GroupInvite"/>).</summary>
     GroupInvite,
-    /// <summary>An E2E-encrypted message in a group chat.</summary>
+    /// <summary>A message (or GIF) in a group chat.</summary>
     GroupChat,
-    /// <summary>A reaction to a message in a group chat.</summary>
+    /// <summary>A reaction to a message in a group chat (an emoji in <c>Text</c>, none to take it away).</summary>
     GroupReaction,
     /// <summary>A member left a group chat.</summary>
     GroupLeave,
@@ -372,12 +407,21 @@ public enum FriendNoteKind
     GroupChatEdit,
     /// <summary>E2E-encrypted TOTP authenticator entries synced between own devices.</summary>
     TotpSync,
+    /// <summary>"I'm calling you" (a video call): meet me on the relay with this secret. Holm before 2.9.1 leaves it unopened.</summary>
+    VideoCall,
 }
 
 public static class FriendNotes
 {
     /// <summary>Notes are text messages: this prefix, the sender's public key, and the sealed note.</summary>
     public const string Prefix = "wnf1 ";
+    /// <summary>Positive client marker stamped inside sealed notes sent by genuine Holm clients.</summary>
+    public const string ClientMarker = "holm";
+    /// <summary>
+    /// When true, notes without <see cref="ClientMarker"/> are rejected. Defaults to false so genuine older Holm
+    /// clients in the wild remain compatible while explicit non-Holm markers and bridge signatures are always refused.
+    /// </summary>
+    internal static bool RequireClientMarker { get; set; }
     static readonly byte[] KeyLabel = "WinNotch friends v1"u8.ToArray(); // former name, kept for friends on older versions
     const int NonceSize = 12, TagSize = 16;
     /// <summary>
@@ -417,25 +461,30 @@ public static class FriendNotes
         public string? N { get; set; }
         /// <summary>In "device": "and who else is there?" – the others answer with their own.</summary>
         public bool? H { get; set; }
-        /// <summary>A unique id for replay protection. Older Holm ignores it; old notes have no id and use a hash fallback.</summary>
+        /// <summary>Unique per-note replay-protection nonce (HOLM-SEC-006). Optional for backwards compatibility.</summary>
         public string? J { get; set; }
         /// <summary>For group chat notes: the group id.</summary>
         public string? E { get; set; }
     }
 
-    /// <summary>The key two friends share: SHA-256 over a label and their ECDH secret.</summary>
+    /// <summary>The key two friends share: SHA-256 over a label and their NIST P-256 ECDH secret.</summary>
     static byte[] SharedKey(ECDiffieHellman mine, string theirPublicKey)
     {
         using var theirs = FriendIdentity.ImportP256PublicKey(theirPublicKey);
         return mine.DeriveKeyFromHash(theirs.PublicKey, HashAlgorithmName.SHA256, KeyLabel, null);
     }
 
-    public static string Seal(FriendIdentity me, Friend to, FriendNote note) => Seal(me, to, note, withId: true);
+    static string NewNoteNonce() => FriendIdentity.Base64Url(RandomNumberGenerator.GetBytes(12));
 
-    /// <summary>Compatibility tests and older senders: the same wnf1 payload without the optional authenticated id.</summary>
-    internal static string SealWithoutNoteId(FriendIdentity me, Friend to, FriendNote note) => Seal(me, to, note, withId: false);
+    static string? CleanNonce(string? nonce)
+        => nonce is { Length: >= 8 and <= 64 } && nonce.All(c => c is >= '!' and <= '~') ? nonce : null;
 
-    static string Seal(FriendIdentity me, Friend to, FriendNote note, bool withId)
+    public static string Seal(FriendIdentity me, Friend to, FriendNote note) => Seal(me, to, note, withNonce: true);
+
+    /// <summary>Compatibility tests and older senders: the same wnf1 payload without the optional authenticated nonce.</summary>
+    internal static string SealWithoutNonce(FriendIdentity me, Friend to, FriendNote note) => Seal(me, to, note, withNonce: false);
+
+    static string Seal(FriendIdentity me, Friend to, FriendNote note, bool withNonce)
     {
         var dto = new NoteDto
         {
@@ -465,6 +514,7 @@ public static class FriendNotes
                 FriendNoteKind.ChatEdit => "chat-edit",
                 FriendNoteKind.GroupChatEdit => "group-chat-edit",
                 FriendNoteKind.TotpSync => "totp-sync",
+                FriendNoteKind.VideoCall => "video-call",
                 _ => throw new ArgumentOutOfRangeException(nameof(note)),
             },
             F = note.From,
@@ -472,7 +522,7 @@ public static class FriendNotes
             S = note.Secret == null ? null : Convert.ToBase64String(note.Secret),
             C = note.Code,
             R = note.RequestId,
-            A = note.Accepted ?? (note.Phone is { On: false } ? false : null),
+            A = note.Accepted,
             U = note.Profile?.Status,
             O = note.Profile?.Color,
             P = note.Profile?.Picture == null ? null : Convert.ToBase64String(note.Profile.Picture),
@@ -489,30 +539,10 @@ public static class FriendNotes
             D = note.Device,
             N = note.ForDevice,
             H = note.Query == true ? true : null,
-            J = withId ? IsNoteId(note.NoteId) ? note.NoteId : NewNoteId() : null,
+            J = withNonce ? CleanNonce(note.Nonce) ?? NewNoteNonce() : null,
             E = note.GroupId,
         };
         return SealDto(me, to, dto);
-    }
-
-    /// <summary>128 random bits, authenticated by the note's GCM tag. The wnf1 prefix and outer layout do not change.</summary>
-    internal static string NewNoteId() => FriendIdentity.Base64Url(RandomNumberGenerator.GetBytes(16));
-
-    static bool IsNoteId(string? id)
-    {
-        if (id is not { Length: 22 } || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))) return false;
-        try { return FriendIdentity.FromBase64Url(id).Length == 16; } catch (FormatException) { return false; }
-    }
-
-    /// <summary>The persisted replay key: an authenticated id when present, otherwise a hash of canonical sealed bytes.</summary>
-    internal static string ReplayId(string text, FriendNote note)
-    {
-        if (note.NoteId is { } id) return "note:" + id;
-        // Open accepts optional base64 padding. Canonicalize both outer fields so adding '=' cannot evade the old-note fallback.
-        var parts = text[Prefix.Length..].Split(' ');
-        string canonical = Prefix + FriendIdentity.Base64Url(FriendIdentity.FromBase64Url(parts[0])) + " "
-                           + FriendIdentity.Base64Url(FriendIdentity.FromBase64Url(parts[1]));
-        return "hash:" + FriendIdentity.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
     internal const int MaxClockSkewSeconds = 300, MaxPastSeconds = 7 * 24 * 60 * 60;
@@ -522,6 +552,16 @@ public static class FriendNotes
     internal static bool IsSentTimePlausible(long sent, long now)
         => sent >= now - OldestSentSeconds && sent <= now + MaxClockSkewSeconds;
 
+    /// <summary>The persisted replay key: an authenticated nonce when present, otherwise a hash of canonical sealed bytes.</summary>
+    internal static string ReplayId(string text, FriendNote note)
+    {
+        if (note.Nonce is { } nonce) return "n:" + nonce;
+        // Open accepts optional base64 padding. Canonicalize both outer fields so adding '=' cannot evade the old-note fallback.
+        var parts = text[Prefix.Length..].Split(' ');
+        string canonical = Prefix + FriendIdentity.Base64Url(FriendIdentity.FromBase64Url(parts[0])) + " "
+                           + FriendIdentity.Base64Url(FriendIdentity.FromBase64Url(parts[1]));
+        return "h:" + FriendIdentity.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
     static int? Trophies(int? count) => count is >= 0 and <= 10_000 ? count : null;
 
     /// <summary>What a profile note says, checked: a picture that isn't a small JPEG or PNG is left out.</summary>
@@ -540,7 +580,19 @@ public static class FriendNotes
 
     /// <summary>Seals a note of any kind, also one this version doesn't know (to test how unknown kinds are met).</summary>
     internal static string SealKind(FriendIdentity me, Friend to, string kind, string from, long sent)
-        => SealDto(me, to, new NoteDto { K = kind, F = from, T = sent });
+        => SealDto(me, to, new NoteDto { K = kind, F = from, T = sent, J = NewNoteNonce() });
+
+    /// <summary>Test helper: seals an arbitrary raw JSON payload as a wnf1 note to exercise legacy and fork inputs.</summary>
+    internal static string SealRawForTests(FriendIdentity me, Friend to, string jsonPayload)
+    {
+        byte[] plain = Encoding.UTF8.GetBytes(jsonPayload);
+        var sealedNote = new byte[NonceSize + TagSize + plain.Length];
+        RandomNumberGenerator.Fill(sealedNote.AsSpan(0, NonceSize));
+        using (var aes = new AesGcm(SharedKey(me.Key, to.Key), TagSize))
+            aes.Encrypt(sealedNote.AsSpan(0, NonceSize), plain, sealedNote.AsSpan(NonceSize + TagSize), sealedNote.AsSpan(NonceSize, TagSize),
+                        Encoding.UTF8.GetBytes(to.Topic));
+        return Prefix + me.PublicKey + " " + FriendIdentity.Base64Url(sealedNote);
+    }
 
     static string SealDto(FriendIdentity me, Friend to, NoteDto dto)
     {
@@ -596,48 +648,51 @@ public static class FriendNotes
                 "profile" => new FriendNote(FriendNoteKind.Profile, from, dto.T, Profile: ProfileOf(from, dto)),
                 "stream" when dto.S != null && Convert.FromBase64String(dto.S) is { Length: ShareCode.SecretLength } streamSecret
                     => new FriendNote(FriendNoteKind.Stream, from, dto.T, Secret: streamSecret),
+                "video-call" when dto.S != null && Convert.FromBase64String(dto.S) is { Length: ShareCode.SecretLength } callSecret
+                    => new FriendNote(FriendNoteKind.VideoCall, from, dto.T, Secret: callSecret),
                 "chat" when ChatText.Clean(ChatText.FromNote(dto.M)) is { } message && Guid.TryParseExact(dto.I, "N", out _)
-                    => new FriendNote(FriendNoteKind.Chat, from, dto.T, Code: dto.C, Text: message, MessageId: dto.I,
+                    => new FriendNote(FriendNoteKind.Chat, from, dto.T, Code: dto.C is { Length: <= 200 } ? dto.C : null, Text: message, MessageId: dto.I,
                                       Gif: dto.G == true ? ChatGif.Clean(message) : null),
                 // An emoji, or none (the reaction was taken away); anything else in it and the note is left unopened.
                 "react" when Guid.TryParseExact(dto.I, "N", out _) && (dto.M == null || ChatReaction.Clean(ChatText.FromNote(dto.M)) != null)
-                    => new FriendNote(FriendNoteKind.Reaction, from, dto.T, Code: dto.C, Text: dto.M == null ? null : ChatReaction.Clean(ChatText.FromNote(dto.M)), MessageId: dto.I),
+                    => new FriendNote(FriendNoteKind.Reaction, from, dto.T, Code: dto.C is { Length: <= 200 } ? dto.C : null,
+                                      Text: dto.M == null ? null : ChatReaction.Clean(ChatText.FromNote(dto.M)), MessageId: dto.I),
                 "device" when OwnDevice.IsId(dto.D) => new FriendNote(FriendNoteKind.Device, from, dto.T, Query: dto.H == true ? true : null, IsPhone: dto.Y == "phone" ? true : null),
                 "phone" when OwnDevice.IsId(dto.D) && PhoneStatus.From(dto.Y, dto.V, dto.W, dto.Z, dto.A, ChatText.FromNote(dto.M)) is { } phone
                     => new FriendNote(FriendNoteKind.Phone, from, dto.T, Phone: phone with { Key = PhoneStatus.CleanKey(dto.I) }),
                 "clipboard" when OwnDevice.IsId(dto.D) && ChatText.Clean(ChatText.FromNote(dto.M)) is { } clip
                     => new FriendNote(FriendNoteKind.Clipboard, from, dto.T, Text: clip),
-                "group-invite" when Guid.TryParseExact(dto.E, "N", out _) && DecodeBoundedUtf8(dto.M, 2400) is { Length: > 0 } inviteJson
+                "group-invite" when ChatGroup.IsId(dto.E) && DecodeBoundedUtf8(dto.M, GroupInvite.MaxPartBytes) is { Length: > 0 } inviteJson
                     => new FriendNote(FriendNoteKind.GroupInvite, from, dto.T, Text: inviteJson, GroupId: dto.E),
-                "group-chat" when Guid.TryParseExact(dto.E, "N", out _) && Guid.TryParseExact(dto.I, "N", out _)
-                                  && DecodeBoundedUtf8(dto.M, 2400) is { Length: > 0 } groupCipher
-                                  && groupCipher.StartsWith(ChatCrypto.GroupCipherPrefix, StringComparison.Ordinal)
-                    => new FriendNote(FriendNoteKind.GroupChat, from, dto.T, Text: groupCipher, MessageId: dto.I,
-                                      Gif: dto.G == true ? "1" : null, GroupId: dto.E),
-                "group-react" when Guid.TryParseExact(dto.E, "N", out _) && Guid.TryParseExact(dto.I, "N", out _)
+                "group-chat" when ChatGroup.IsId(dto.E) && Guid.TryParseExact(dto.I, "N", out _) && ChatText.Clean(ChatText.FromNote(dto.M)) is { } groupMessage
+                    => new FriendNote(FriendNoteKind.GroupChat, from, dto.T, Text: groupMessage, MessageId: dto.I,
+                                      Gif: dto.G == true ? ChatGif.Clean(groupMessage) : null, GroupId: dto.E),
+                "group-react" when ChatGroup.IsId(dto.E) && Guid.TryParseExact(dto.I, "N", out _)
                                    && (dto.M == null || ChatReaction.Clean(ChatText.FromNote(dto.M)) != null)
                     => new FriendNote(FriendNoteKind.GroupReaction, from, dto.T,
                                       Text: dto.M == null ? null : ChatReaction.Clean(ChatText.FromNote(dto.M)),
                                       MessageId: dto.I, GroupId: dto.E),
-                "group-leave" when Guid.TryParseExact(dto.E, "N", out _)
+                "group-leave" when ChatGroup.IsId(dto.E)
                     => new FriendNote(FriendNoteKind.GroupLeave, from, dto.T, GroupId: dto.E),
                 "chat-edit" when ChatText.Clean(ChatText.FromNote(dto.M)) is { } editedText && Guid.TryParseExact(dto.I, "N", out _)
-                    => new FriendNote(FriendNoteKind.ChatEdit, from, dto.T, Code: dto.C, Text: editedText, MessageId: dto.I),
-                "group-chat-edit" when Guid.TryParseExact(dto.E, "N", out _) && Guid.TryParseExact(dto.I, "N", out _)
-                                       && DecodeBoundedUtf8(dto.M, 2400) is { Length: > 0 } editedGroupCipher
-                                       && editedGroupCipher.StartsWith(ChatCrypto.GroupCipherPrefix, StringComparison.Ordinal)
-                    => new FriendNote(FriendNoteKind.GroupChatEdit, from, dto.T, Text: editedGroupCipher, MessageId: dto.I, GroupId: dto.E),
+                    => new FriendNote(FriendNoteKind.ChatEdit, from, dto.T, Code: dto.C is { Length: <= 200 } ? dto.C : null, Text: editedText, MessageId: dto.I),
+                "group-chat-edit" when ChatGroup.IsId(dto.E) && Guid.TryParseExact(dto.I, "N", out _) && ChatText.Clean(ChatText.FromNote(dto.M)) is { } editedGroupText
+                    => new FriendNote(FriendNoteKind.GroupChatEdit, from, dto.T, Text: editedGroupText, MessageId: dto.I, GroupId: dto.E),
                 "totp-sync" when OwnDevice.IsId(dto.D) && (dto.H == true || DecodeBoundedUtf8(dto.M, 2400) is { Length: > 0 })
                     => new FriendNote(FriendNoteKind.TotpSync, from, dto.T,
                                       Text: dto.M != null ? DecodeBoundedUtf8(dto.M, 2400) : null,
                                       Query: dto.H == true ? true : null),
-                _ => null, // a kind from a newer Holm: left unopened, as older ones leave "wave"
+                _ => null, // a kind from a newer or retired Holm: left unopened, as older ones leave "wave"
             };
             if (note != null)
             {
                 senderKey = parts[0];
-                note = note with { Device = OwnDevice.IsId(dto.D) ? dto.D : null, ForDevice = OwnDevice.IsId(dto.N) ? dto.N : null,
-                                   NoteId = IsNoteId(dto.J) ? dto.J : null };
+                note = note with
+                {
+                    Device = OwnDevice.IsId(dto.D) ? dto.D : null,
+                    ForDevice = OwnDevice.IsId(dto.N) ? dto.N : null,
+                    Nonce = CleanNonce(dto.J),
+                };
             }
             return note;
         }
@@ -662,11 +717,15 @@ public static class FriendNotes
 /// </summary>
 public static class FriendInbox
 {
-    const int MaxPollBytes = 256 * 1024, MaxLineChars = 64 * 1024;
+    internal const int MaxPollBytes = 256 * 1024, MaxLineChars = 64 * 1024;
     static readonly HttpClient Http = new(InboxHandler())
     {
         Timeout = Timeout.InfiniteTimeSpan, // our inbox is one long request; posting has its own token
-        DefaultRequestHeaders = { { "User-Agent", "Holm-Friends/1" } },
+        DefaultRequestHeaders =
+        {
+            { "User-Agent", "Holm-Friends/1" },
+            { FriendIdentity.ClientHeaderName, FriendIdentity.ClientHeaderValue },
+        },
     };
     static readonly HttpMessageInvoker WebSocketHttp = new(InboxHandler());
 
@@ -752,15 +811,24 @@ public static class FriendInbox
         }
     }
 
-    /// <summary>Leaves a sealed invite card at HolyNotch's relay, where it waits 12 hours.</summary>
+    /// <summary>
+    /// Leaves a sealed invite card at an invite code's inbox on HolyNotch's relay, where it waits 12 hours.
+    /// Does not mirror invite cards to third-party ntfy.sh by default (HOLM-SEC-028).
+    /// </summary>
     /// <exception cref="IOException">The relay did not take it.</exception>
     public static Task PublishInviteAsync(string topic, string card, CancellationToken ct)
         => PostToAsync(FriendIdentity.RelayServer, topic, card, true, ct);
 
-    /// <summary>The invite cards at HolyNotch's relay (and at a test's fake ntfy; ntfy.sh itself is retired).</summary>
+    /// <summary>The invite cards waiting at an invite code's inbox on HolyNotch's relay, newest first.</summary>
     /// <exception cref="IOException">The relay couldn't be reached.</exception>
-    public static async Task<List<string>> FetchInviteAsync(string topic, CancellationToken ct)
+    public static async Task<List<string>> FetchInviteAsync(string topic, CancellationToken ct, bool allowLegacyNtfy = false)
     {
+        if (!allowLegacyNtfy)
+        {
+            var relayCards = await FetchInviteFromAsync(FriendIdentity.RelayServer, topic, ct).ConfigureAwait(false);
+            relayCards.Reverse();
+            return relayCards;
+        }
         var relay = FetchInviteFromAsync(FriendIdentity.RelayServer, topic, ct);
         var legacy = FriendIdentity.IsRetired(null) ? relay : FetchInviteFromAsync(FriendIdentity.DefaultServer, topic, ct);
         await EitherAsync(relay, legacy).ConfigureAwait(false);
@@ -790,9 +858,7 @@ public static class FriendInbox
             string url = InboxUrl(server, topic) + "/json?poll=1&since=12h";
             using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) throw new IOException($"{Host(server)} answered {(int)response.StatusCode}");
-            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
-            byte[] bytes = await BoundedIo.ReadAllBytesAsync(stream, MaxPollBytes, timeout.Token).ConfigureAwait(false);
-            string body = Encoding.UTF8.GetString(bytes);
+            string body = await BoundedIo.ReadStringAsync(response.Content, MaxPollBytes, timeout.Token).ConfigureAwait(false);
             foreach (string line in body.Split('\n'))
                 if (TryParse(line, out bool isMessage, out _, out _, out string? text) && isMessage && text != null
                     && text.StartsWith(FriendInvite.Prefix, StringComparison.Ordinal))
@@ -825,25 +891,24 @@ public static class FriendInbox
                 HttpResponseMessage response;
                 using (var headers = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    headers.CancelAfter(TimeSpan.FromSeconds(20));
+                    headers.CancelAfter(TimeSpan.FromSeconds(20)); // a server that accepts but never answers is tried again
                     response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, headers.Token).ConfigureAwait(false);
                 }
-                using (response)
+                using var ownedResponse = response;
+                response.EnsureSuccessStatusCode();
+                using var stream = new StreamReader(await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
+                var reader = new BoundedLineReader(stream, MaxLineChars);
+                log?.Invoke("Friends inbox connected: " + Host(server));
+                delay = TimeSpan.FromSeconds(2);
+                var events = new InboxEvents(received, handled);
+                while (true)
                 {
-                    response.EnsureSuccessStatusCode();
-                    using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
-                    log?.Invoke("Friends inbox connected: " + Host(server));
-                    delay = TimeSpan.FromSeconds(2);
-                    var events = new InboxEvents(received, handled);
-                    while (true)
-                    {
-                        // ntfy sends a keepalive every 45 s; silence means the connection died (sleep, a new Wi-Fi).
-                        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        idle.CancelAfter(TimeSpan.FromSeconds(100));
-                        string? line = await ReadLineBoundedAsync(reader, idle.Token).ConfigureAwait(false);
-                        if (line == null) break;
-                        if (await events.LineAsync(line).ConfigureAwait(false) is > 0 and long time) since = time; // keepalives move the catch-up point on too
-                    }
+                    // ntfy sends a keepalive every 45 s; silence means the connection died (sleep, a new Wi-Fi).
+                    using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    idle.CancelAfter(TimeSpan.FromSeconds(100));
+                    string? line = await reader.ReadLineAsync(idle.Token).ConfigureAwait(false);
+                    if (line == null) break;
+                    if (await events.LineAsync(line).ConfigureAwait(false) is > 0 and long time) since = time; // keepalives move the catch-up point on too
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
@@ -854,23 +919,6 @@ public static class FriendInbox
         }
     }
 
-    static async Task<string?> ReadLineBoundedAsync(StreamReader reader, CancellationToken ct)
-    {
-        var chars = new List<char>(256);
-        char[] buffer = new char[256];
-        while (true)
-        {
-            int read = await reader.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
-            if (read == 0) return chars.Count == 0 ? null : new string(chars.ToArray());
-            for (int i = 0; i < read; i++)
-            {
-                if (buffer[i] == '\n') return new string(chars.ToArray());
-                if (chars.Count >= MaxLineChars) throw new IOException("A line from the friend inbox is too large.");
-                chars.Add(buffer[i]);
-            }
-        }
-    }
-
     /// <summary>
     /// Follows our inbox on the relay with a WebSocket, like <see cref="FollowAsync"/>: the relay sends an "open" event,
     /// the notes kept since <paramref name="since"/> (it keeps a week's), then each new one. Between notes the line is
@@ -878,7 +926,7 @@ public static class FriendInbox
     /// connection. <paramref name="connected"/> runs each time the relay let us in.
     /// </summary>
     public static async Task FollowRelayAsync(string topic, long? since, Func<string, long, string, Task> received, Action<long> handled,
-                                              Action? connected, Action<string>? log, CancellationToken ct, string? server = null)
+                                              Action? connected, Action<string>? log, CancellationToken ct, string? readToken = null, string? server = null)
     {
         server ??= FriendIdentity.RelayServer;
         var delay = TimeSpan.FromSeconds(2);
@@ -891,6 +939,9 @@ public static class FriendInbox
                 ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(30);
                 ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(30); // a ping without a pong ends the connection
                 ws.Options.SetRequestHeader("User-Agent", "Holm-Friends/1");
+                ws.Options.SetRequestHeader(FriendIdentity.ClientHeaderName, FriendIdentity.ClientHeaderValue);
+                if (!string.IsNullOrEmpty(readToken))
+                    ws.Options.SetRequestHeader("X-Holm-Read-Token", readToken);
                 string url = Regex.Replace(InboxUrl(server, topic), "^http", "ws") + "/ws" + (since != null ? "?since=" + since : "");
                 using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {

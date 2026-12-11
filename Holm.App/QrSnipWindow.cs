@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
@@ -15,9 +16,15 @@ using ZXing.Common;
 
 namespace Holm.App;
 
+enum QrSnipStatus { Decoded, NoQr, Cancelled, CaptureFailed }
+
+sealed record QrSnipResult(QrSnipStatus Status, string? Text = null);
+
 /// <summary>
-/// Snipping-tool style fullscreen overlay that lets the user drag a rectangle over a QR code on the screen
-/// and decodes it with ZXing.Net. Works identically on Windows and Linux via <see cref="ScreenImage"/>.
+/// Reads a QR code from the screen, the same way on every system: the screen is read once and shown unchanged in a
+/// window over it, you drag a box around the code (Escape or a right click cancels), and the box is decoded with
+/// ZXing.Net, which is plain managed code (no camera, no system library). What is decoded is what the screen showed
+/// when the window opened; the picture stays in memory and is dropped with the window.
 /// </summary>
 sealed class QrSnipWindow : Window
 {
@@ -25,11 +32,12 @@ sealed class QrSnipWindow : Window
     readonly Canvas _overlay = new();
     readonly Rectangle _dimTop = DimRect(), _dimBottom = DimRect(), _dimLeft = DimRect(), _dimRight = DimRect();
     readonly Border _selectionBox;
-    readonly Border _hint;
+    readonly TextBlock _hintText;
     Point _start;
-    bool _dragging, _done, _activated;
+    bool _dragging, _decoding, _done, _activated;
 
-    public event Action<string?>? Done;
+    /// <summary>The outcome of the snip (decoded text, no QR found, or cancelled). Raised once.</summary>
+    public event Action<QrSnipResult>? Done;
 
     public QrSnipWindow(ScreenImage shot, PixelRect bounds, double scaling)
     {
@@ -42,12 +50,14 @@ sealed class QrSnipWindow : Window
         Position = bounds.Position;
         Width = bounds.Width / scaling;
         Height = bounds.Height / scaling;
+        // Full screen on every system, so the window covers the whole display even if the system resizes it on the way.
         WindowState = WindowState.FullScreen;
         Background = Brushes.Black;
         Cursor = new Cursor(StandardCursorType.Cross);
         FontFamily = Fonts.Text;
         Fonts.ApplyRendering(this);
 
+        // 96 DPI on purpose: the bitmap then fills the window whatever the display's scaling.
         var full = new WriteableBitmap(new PixelSize(shot.Width, shot.Height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
         using (var buffer = full.Lock())
         {
@@ -65,14 +75,21 @@ sealed class QrSnipWindow : Window
 
         _selectionBox = new Border
         {
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x0A, 0x84, 0xFF)),
+            BorderBrush = Look.Accent,
             BorderThickness = new Thickness(2),
             CornerRadius = new CornerRadius(4),
             IsVisible = false,
             IsHitTestVisible = false,
         };
 
-        _hint = new Border
+        _hintText = new TextBlock
+        {
+            Text = L10n.T("Drag a box around the QR code · Esc or right-click cancels"),
+            Foreground = Brushes.White,
+            FontSize = 13,
+            FontWeight = FontWeight.Medium,
+        };
+        var hint = new Border
         {
             Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x10, 0x10, 0x14)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(0x44, 0xFF, 0xFF, 0xFF)),
@@ -83,13 +100,7 @@ sealed class QrSnipWindow : Window
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 28, 0, 0),
             IsHitTestVisible = false,
-            Child = new TextBlock
-            {
-                Text = "Drag a rectangle around the QR code · Esc or right-click cancels",
-                Foreground = Brushes.White,
-                FontSize = 13,
-                FontWeight = FontWeight.Medium,
-            },
+            Child = _hintText,
         };
 
         _overlay.Children.Add(_dimTop);
@@ -101,16 +112,17 @@ sealed class QrSnipWindow : Window
         var layers = new Grid();
         layers.Children.Add(screen);
         layers.Children.Add(_overlay);
-        layers.Children.Add(_hint);
+        layers.Children.Add(hint);
         Content = layers;
 
         SizeChanged += (_, _) => UpdateDim(default, showSelection: false);
         PointerPressed += OnPressed;
         PointerMoved += OnMoved;
         PointerReleased += OnReleased;
-        KeyDown += (_, e) => { if (e.Key == Key.Escape) { e.Handled = true; Finish(null); } };
+        KeyDown += (_, e) => { if (e.Key == Key.Escape) { e.Handled = true; Finish(new QrSnipResult(QrSnipStatus.Cancelled)); } };
         Activated += (_, _) => _activated = true;
-        Deactivated += (_, _) => { if (_activated) Finish(null); };
+        Deactivated += (_, _) => { if (_activated && !_decoding) Finish(new QrSnipResult(QrSnipStatus.Cancelled)); };
+        Closed += (_, _) => { if (!_done) { _done = true; Done?.Invoke(new QrSnipResult(QrSnipStatus.Cancelled)); } };
         Opened += (_, _) => { Activate(); Focus(); UpdateDim(default, showSelection: false); };
     }
 
@@ -118,8 +130,9 @@ sealed class QrSnipWindow : Window
 
     void OnPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (_decoding) return;
         var pt = e.GetCurrentPoint(this);
-        if (pt.Properties.IsRightButtonPressed) { Finish(null); return; }
+        if (pt.Properties.IsRightButtonPressed) { Finish(new QrSnipResult(QrSnipStatus.Cancelled)); return; }
         if (!pt.Properties.IsLeftButtonPressed) return;
         _start = pt.Position;
         _dragging = true;
@@ -132,7 +145,7 @@ sealed class QrSnipWindow : Window
         UpdateDim(MakeRect(_start, e.GetPosition(this)), showSelection: true);
     }
 
-    void OnReleased(object? sender, PointerReleasedEventArgs e)
+    async void OnReleased(object? sender, PointerReleasedEventArgs e)
     {
         if (!_dragging) return;
         _dragging = false;
@@ -142,7 +155,15 @@ sealed class QrSnipWindow : Window
             UpdateDim(default, showSelection: false);
             return;
         }
-        Finish(DecodeRegion(rect));
+        // The box is copied here; the search itself (slow for a big box) runs off the interface's thread.
+        var crop = Crop(rect);
+        if (crop == null) { Finish(new QrSnipResult(QrSnipStatus.NoQr)); return; }
+        _decoding = true;
+        _hintText.Text = L10n.T("Reading the QR code…");
+        string? text = null;
+        try { text = await Task.Run(() => Decode(crop.Value.Pixels, crop.Value.Width, crop.Value.Height)); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { text = null; }
+        Finish(string.IsNullOrWhiteSpace(text) ? new QrSnipResult(QrSnipStatus.NoQr) : new QrSnipResult(QrSnipStatus.Decoded, text));
     }
 
     static Rect MakeRect(Point a, Point b)
@@ -187,7 +208,8 @@ sealed class QrSnipWindow : Window
         r.Height = Math.Max(0, h);
     }
 
-    string? DecodeRegion(Rect dipRect)
+    /// <summary>The box (in the window's units) as picture pixels, copied out of the screenshot.</summary>
+    (byte[] Pixels, int Width, int Height)? Crop(Rect dipRect)
     {
         if (Bounds.Width <= 0 || Bounds.Height <= 0) return null;
         double sx = _shot.Width / Bounds.Width;
@@ -200,7 +222,12 @@ sealed class QrSnipWindow : Window
         var crop = new byte[w * h * 4];
         for (int row = 0; row < h; row++)
             Buffer.BlockCopy(_shot.Bgra, ((y + row) * _shot.Width + x) * 4, crop, row * w * 4, w * 4);
+        return (crop, w, h);
+    }
 
+    /// <summary>The text of the QR code in the pixels (Bgra), also a light-on-dark or turned one, or null.</summary>
+    static string? Decode(byte[] bgra, int width, int height)
+    {
         var reader = new BarcodeReaderGeneric
         {
             AutoRotate = true,
@@ -211,16 +238,15 @@ sealed class QrSnipWindow : Window
                 PossibleFormats = new List<BarcodeFormat> { BarcodeFormat.QR_CODE },
             },
         };
-        var source = new RGBLuminanceSource(crop, w, h, RGBLuminanceSource.BitmapFormat.BGRA32);
-        var result = reader.Decode(source);
-        return result?.Text;
+        var source = new RGBLuminanceSource(bgra, width, height, RGBLuminanceSource.BitmapFormat.BGRA32);
+        return reader.Decode(source)?.Text;
     }
 
-    void Finish(string? text)
+    void Finish(QrSnipResult result)
     {
         if (_done) return;
         _done = true;
         Close();
-        Done?.Invoke(text);
+        Done?.Invoke(result);
     }
 }

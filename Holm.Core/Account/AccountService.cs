@@ -76,8 +76,6 @@ internal sealed class AccountService : IDisposable
 
     public bool SignedIn => _file.Uid != null;
     public string? Email => _file.Email;
-    /// <summary>The account and this PC have different friend codes and the person hasn't said which to use yet.</summary>
-    public bool IdentityPending => _identityAsked;
     public bool Syncing { get; private set; }
     public DateTimeOffset? LastSync => _file.LastSync is long t and > 0 ? DateTimeOffset.FromUnixTimeSeconds(t) : null;
     /// <summary>Why the last sync failed, in words for the person; null when it worked.</summary>
@@ -257,6 +255,8 @@ internal sealed class AccountService : IDisposable
             }
             catch (AccountException ex) { problem = ex.Message; }
             catch (CryptographicException) { problem = "The account's data couldn't be opened. Sign out and in again."; }
+            // Anything else (a section this version can't read) must not leave "Syncing…" on for good or reach the UI thread.
+            catch (Exception ex) when (ex is not OperationCanceledException) { problem = ex.Message; Diag.Error(ex); }
             await _ui(() =>
             {
                 Syncing = false;
@@ -273,7 +273,7 @@ internal sealed class AccountService : IDisposable
     async Task<bool> SyncOnceAsync(CancellationToken ct)
     {
         var session = await SessionAsync(ct).ConfigureAwait(false);
-        byte[] dataKey = DataKey();
+        byte[] dataKey = (byte[])DataKey().Clone(); // SignOut zeroes the original, also in the middle of a sync
         string uid = session.Uid;
 
         var reads = SyncSections.All.ToDictionary(s => s, s => _firebase.GetAsync(SectionPath(uid, s), session.IdToken, ct));
@@ -299,6 +299,7 @@ internal sealed class AccountService : IDisposable
 
         foreach (var (section, plain) in writes)
         {
+            if (_session?.Uid != uid) return true; // signed out meanwhile: write nothing more
             var fields = new Dictionary<string, string> { ["data"] = AccountVault.SealSection(dataKey, uid, section, plain) };
             if (!await _firebase.PutAsync(SectionPath(uid, section), fields, docs[section]?.UpdateTime, session.IdToken, ct).ConfigureAwait(false))
                 return false;
@@ -434,7 +435,12 @@ internal sealed class AccountService : IDisposable
 
     static AccountFile Load(string path)
     {
-        try { return File.Exists(path) ? JsonSerializer.Deserialize<AccountFile>(PrivateStorage.ReadAllText(path), AccountJson.Options) ?? new() : new(); }
+        try
+        {
+            if (!File.Exists(path)) return new();
+            SecurityGuards.SetPrivatePermissions(path);
+            return JsonSerializer.Deserialize<AccountFile>(File.ReadAllText(path), AccountJson.Options) ?? new();
+        }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
             Diag.Log("Account file unreadable, signed out: " + ex.Message);
@@ -447,7 +453,8 @@ internal sealed class AccountService : IDisposable
         if (AppSettings.ReadOnly || _file.Uid == null) return;
         try
         {
-            PrivateStorage.WriteAllTextAtomic(_path, JsonSerializer.Serialize(_file, AccountJson.Options));
+            SecurityGuards.EnsurePrivateDirectory(Path.GetDirectoryName(_path)!);
+            SecurityGuards.WritePrivateFile(_path, JsonSerializer.Serialize(_file, AccountJson.Options));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Diag.Log("Couldn't save the account: " + ex.Message); }
     }

@@ -52,43 +52,50 @@ sealed unsafe class LinuxScreenGrabber : IScreenGrabber
 
     public ScreenImage? Grab()
     {
-        IntPtr image = IntPtr.Zero, previousHandler = IntPtr.Zero;
+        IntPtr prevHandler = XSetErrorHandler(IgnoreErrors);
+        IntPtr image = IntPtr.Zero;
         try
         {
-            // Xlib's default error handler exits the process. Monitor geometry can change between frames, so both
-            // geometry and capture run under a scoped handler and are clamped to the current root window.
-            previousHandler = XSetErrorHandler(IgnoreErrors);
-            if (XGetGeometry(_display, _root, out _, out _, out _, out uint rootWidth, out uint rootHeight, out _, out _) == 0)
+            if (XGetGeometry(_display, _root, out _, out _, out _, out uint rootW, out uint rootH, out _, out _) == 0)
                 return null;
-            if (!TryCaptureBounds(_x, _y, _areaWidth, _areaHeight, rootWidth, rootHeight,
-                    out int x0, out int y0, out int captureWidth, out int captureHeight)) return null;
 
-            image = XGetImage(_display, _root, x0, y0, (uint)captureWidth, (uint)captureHeight, ulong.MaxValue, ZPixmap);
+            if (!TryCaptureBounds(_x, _y, _areaWidth, _areaHeight, rootW, rootH, out int x0, out int y0, out int rw, out int rh))
+                return null;
+
+            image = XGetImage(_display, _root, x0, y0, (uint)rw, (uint)rh, ulong.MaxValue, ZPixmap);
             if (image == IntPtr.Zero) return null;
+
             var info = (XImage*)image;
-            if (info->BitsPerPixel != 32 || info->ByteOrder != 0 || info->Data == IntPtr.Zero
-                || info->Width < captureWidth || info->Height < captureHeight || info->BytesPerLine < captureWidth * 4) return null;
+            if (info->Data == IntPtr.Zero || info->BitsPerPixel != 32 || info->ByteOrder != 0
+                || info->Width < rw || info->Height < rh || info->BytesPerLine < rw * 4)
+                return null; // a true-colour screen, blue first
 
             var pixels = new byte[_width * _height * 4];
             byte* data = (byte*)info->Data;
             int stride = info->BytesPerLine;
+            int offX = x0 - _x, offY = y0 - _y;
             fixed (byte* target = pixels)
             {
                 for (int row = 0; row < _height; row++)
                 {
-                    int sy0 = Math.Min(captureHeight - 1, _rowStart[row]);
-                    int sy1 = Math.Clamp(_rowStart[row + 1], sy0 + 1, captureHeight);
+                    int rowStart = _rowStart[row], rowEnd = Math.Max(rowStart + 1, _rowStart[row + 1]);
+                    int cy0 = Math.Max(rowStart, offY), cy1 = Math.Min(rowEnd, offY + rh);
                     for (int column = 0; column < _width; column++)
                     {
-                        int sx0 = Math.Min(captureWidth - 1, _columnStart[column]);
-                        int sx1 = Math.Clamp(_columnStart[column + 1], sx0 + 1, captureWidth);
-                        int b = 0, g = 0, r = 0, n = (sx1 - sx0) * (sy1 - sy0);
-                        for (int sy = sy0; sy < sy1; sy++)
-                        {
-                            byte* p = data + sy * stride + sx0 * 4;
-                            for (int sx = sx0; sx < sx1; sx++, p += 4) { b += p[0]; g += p[1]; r += p[2]; }
-                        }
+                        int colStart = _columnStart[column], colEnd = Math.Max(colStart + 1, _columnStart[column + 1]);
+                        int cx0 = Math.Max(colStart, offX), cx1 = Math.Min(colEnd, offX + rw);
                         byte* q = target + (row * _width + column) * 4;
+                        if (cx1 <= cx0 || cy1 <= cy0)
+                        {
+                            q[0] = 0; q[1] = 0; q[2] = 0; q[3] = 0xFF;
+                            continue;
+                        }
+                        int b = 0, g = 0, r = 0, n = (cx1 - cx0) * (cy1 - cy0);
+                        for (int sy = cy0; sy < cy1; sy++)
+                        {
+                            byte* p = data + (sy - offY) * stride + (cx0 - offX) * 4;
+                            for (int sx = cx0; sx < cx1; sx++, p += 4) { b += p[0]; g += p[1]; r += p[2]; }
+                        }
                         q[0] = (byte)(b / n); q[1] = (byte)(g / n); q[2] = (byte)(r / n); q[3] = 0xFF;
                     }
                 }
@@ -104,7 +111,7 @@ sealed unsafe class LinuxScreenGrabber : IScreenGrabber
                 if (info->Data != IntPtr.Zero) XFree(info->Data);
                 XFree(image);
             }
-            if (previousHandler != IntPtr.Zero) XSetErrorHandler(previousHandler);
+            if (prevHandler != IntPtr.Zero) XSetErrorHandler(prevHandler);
         }
     }
 
@@ -182,17 +189,17 @@ sealed unsafe class LinuxScreenGrabber : IScreenGrabber
         public IntPtr Name;
     }
 
+    static readonly ErrorHandler IgnoreErrors = (_, _) => 0;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int ErrorHandler(IntPtr display, IntPtr error);
+
     [DllImport(X11)] static extern IntPtr XOpenDisplay(IntPtr name);
     [DllImport(X11)] static extern int XCloseDisplay(IntPtr display);
     [DllImport(X11)] static extern IntPtr XDefaultRootWindow(IntPtr display);
     [DllImport(X11)] static extern int XGetGeometry(IntPtr display, IntPtr drawable, out IntPtr root, out int x, out int y, out uint width, out uint height, out uint border, out uint depth);
     [DllImport(X11)] static extern IntPtr XGetImage(IntPtr display, IntPtr drawable, int x, int y, uint width, uint height, ulong planeMask, int format);
     [DllImport(X11)] static extern int XFree(IntPtr data);
-    [DllImport(XFixes)] static extern bool XFixesQueryExtension(IntPtr display, out int eventBase, out int errorBase);
-    [DllImport(XFixes)] static extern XFixesCursorImage* XFixesGetCursorImage(IntPtr display);
     [DllImport(X11)] static extern IntPtr XSetErrorHandler(ErrorHandler handler);
     [DllImport(X11)] static extern IntPtr XSetErrorHandler(IntPtr handler);
-
-    static readonly ErrorHandler IgnoreErrors = (_, _) => 0;
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int ErrorHandler(IntPtr display, IntPtr error);
+    [DllImport(XFixes)] static extern bool XFixesQueryExtension(IntPtr display, out int eventBase, out int errorBase);
+    [DllImport(XFixes)] static extern XFixesCursorImage* XFixesGetCursorImage(IntPtr display);
 }

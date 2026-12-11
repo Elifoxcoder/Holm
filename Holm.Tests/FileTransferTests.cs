@@ -180,7 +180,7 @@ public class FileTransferTests
     [InlineData("payload.exe.")]
     [InlineData("payload.exe ")]
     public void Executable_script_and_shortcut_names_are_never_opened(string name)
-        => Assert.True(FileTransfer.IsDangerousToOpen(name));
+        => Assert.True(SecurityGuards.IsDangerousOpenExtension(name));
 
     [Theory]
     [InlineData("photo.jpg")]
@@ -190,17 +190,16 @@ public class FileTransferTests
     [InlineData("script.exe.txt")]
     [InlineData("README")]
     public void Ordinary_received_files_can_still_be_opened(string name)
-        => Assert.False(FileTransfer.IsDangerousToOpen(name));
+        => Assert.False(SecurityGuards.IsDangerousOpenExtension(name));
 
     [Fact]
     public void Offer_totals_are_checked_against_the_wire_limit()
     {
         string exact = $$"""{"Sender":"Lena","Files":[{"Name":"big.bin","Size":{{FileTransfer.MaxTotalBytes}}}]}""";
         string tooBig = $$"""{"Sender":"Lena","Files":[{"Name":"big.bin","Size":{{FileTransfer.MaxTotalBytes + 1}}}]}""";
-        Assert.Equal(FileTransfer.MaxTotalBytes, FileTransfer.ParseOffer(Encoding.UTF8.GetBytes(exact)).TotalBytes);
-        Assert.Throws<InvalidDataException>(() => FileTransfer.ParseOffer(Encoding.UTF8.GetBytes(tooBig)));
+        Assert.Equal(FileTransfer.MaxTotalBytes, FileTransfer.ParseOfferFrame(new byte[] { 1 }.Concat(Encoding.UTF8.GetBytes(exact)).ToArray()).TotalBytes);
+        Assert.Throws<InvalidDataException>(() => FileTransfer.ParseOfferFrame(new byte[] { 1 }.Concat(Encoding.UTF8.GetBytes(tooBig)).ToArray()));
     }
-
     [Fact]
     public async Task A_text_offer_cannot_save_a_program_extension()
     {
@@ -214,8 +213,8 @@ public class FileTransferTests
         var receive = FileTransfer.ReceiveAsync(receiver, _ => Task.FromResult(true), target.Path, null, ct);
         await evil.SendAsync(new byte[] { 1 }.Concat(json).ToArray(), ct);
         await evil.ReceiveAsync(ct);
-        await evil.SendAsync(new byte[] { (byte)3, 1, 2, 3, 4 }, ct);
-        await evil.SendAsync(new byte[] { (byte)4 }, ct);
+        await evil.SendAsync(new byte[] { 3, 1, 2, 3, 4 }, ct);
+        await evil.SendAsync(new byte[] { 4 }, ct);
         await evil.ReceiveAsync(ct);
 
         string saved = Assert.Single((await receive)!);
@@ -257,6 +256,45 @@ public class FileTransferTests
         await Assert.ThrowsAsync<TimeoutException>(() => receive2); // bytes arrived, but no Done
     }
 
+    [Theory]
+    [InlineData("notes.txt", "notes.txt")]
+    [InlineData("evil.bat", "evil.txt")]
+    [InlineData("photo.jpg.exe", "photo.jpg.txt")]
+    [InlineData(".bashrc", "Beamed text.txt")]
+    public void A_beamed_text_always_ends_in_txt(string offered, string expected)
+        => Assert.Equal(expected, FileTransfer.TextFileName(offered));
+
+    [Fact]
+    public void Sender_names_lose_text_direction_marks()
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Sender = "Lena\u202Etxt.exe\u2066", Files = new[] { new { Name = "a.jpg", Size = 1 } },
+        });
+        var offer = FileTransfer.ParseOfferFrame(new byte[] { 1 }.Concat(json).ToArray());
+        Assert.Equal("Lenatxt.exe", offer.Sender);
+        Assert.Equal("Noah", FileTransfer.CleanDisplayName("\u200FNoah\u200E", 40));
+    }
+
+    [Fact]
+    public void Only_an_offer_can_open_a_transfer()
+    {
+        Assert.Throws<InvalidDataException>(() => FileTransfer.ParseOfferFrame(new byte[] { 3, 1, 2 }));
+        Assert.Throws<InvalidDataException>(() => FileTransfer.ParseOfferFrame(new byte[] { 1 }));
+        Assert.Throws<InvalidDataException>(() => FileTransfer.ParseOfferFrame(new byte[] { 1, (byte)'{', (byte)'}' }));
+    }
+
+    [Theory]
+    [InlineData("tool.appref-ms")]
+    [InlineData("setup.run")]
+    [InlineData("payload.bin")]
+    [InlineData("evil.service")]
+    [InlineData("app.snap")]
+    [InlineData("link.webloc")]
+    [InlineData("macro.ahk")]
+    [InlineData("image.iso")]
+    public void Newly_blocked_extensions_are_never_opened(string name)
+        => Assert.True(SecurityGuards.IsDangerousOpenExtension(name));
     /// <summary>Progress&lt;T&gt; posts to a thread pool; this reports right away so the test can check the last value.</summary>
     sealed class SyncProgress(Action<double> report) : IProgress<double>
     {
@@ -421,6 +459,31 @@ public class FileTransferUncancellableReadTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send);
         await Assert.ThrowsAsync<FileTransfer.SenderCancelledException>(() => receive);
+        Assert.Empty(Directory.GetFiles(target.Path));
+    }
+
+    [Fact]
+    public async Task Silent_stubborn_peers_still_hit_offer_and_frame_timeouts()
+    {
+        using var target = new TempFolder();
+        var (a, b) = await Net.LoopbackPairAsync();
+        var key = RandomNumberGenerator.GetBytes(32);
+        await using var silentSender = new SecureChannel(a, key, initiator: true);
+        await using var receiver = new SecureChannel(new StubbornStream(b), key, initiator: false);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => FileTransfer.ReceiveAsync(
+            receiver, (_, _) => Task.FromResult(true), target.Path, null, Net.Timeout(5),
+            initialOfferTimeout: TimeSpan.FromMilliseconds(200), frameIdleTimeout: TimeSpan.FromMilliseconds(200)));
+
+        var (c, d) = await Net.LoopbackPairAsync();
+        await using var stalledSender = new SecureChannel(c, key, initiator: true);
+        await using var receiver2 = new SecureChannel(new StubbornStream(d), key, initiator: false);
+        byte[] offerJson = JsonSerializer.SerializeToUtf8Bytes(new { Sender = "Noah", Files = new[] { new { Name = "stall.bin", Size = 100 } } });
+        await stalledSender.SendAsync(new byte[] { 1 }.Concat(offerJson).ToArray(), Net.Timeout(5));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => FileTransfer.ReceiveAsync(
+            receiver2, (_, _) => Task.FromResult(true), target.Path, null, Net.Timeout(5),
+            initialOfferTimeout: TimeSpan.FromSeconds(2), frameIdleTimeout: TimeSpan.FromMilliseconds(200)));
         Assert.Empty(Directory.GetFiles(target.Path));
     }
 }

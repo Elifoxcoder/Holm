@@ -9,7 +9,6 @@ using Avalonia.Threading;
 using Holm.Platform;
 using WinNotch;
 using WinNotch.Notify;
-using WinNotch.Sharing;
 
 namespace Holm.App;
 
@@ -112,22 +111,23 @@ public sealed partial class NotchWindow
         // A card already showing keeps its place; a short note will do then.
         if (_taskVisible)
         {
-            ShowPeek(DownloadGlyph, "Downloaded " + name, "", null);
+            ShowPeek(DownloadGlyph, L10n.T("Downloaded ") + name, "", null);
             return;
         }
-        (string Label, Action Act)? open = FileTransfer.IsDangerousToOpen(file)
-            ? null : ("Open", () => { HideTask(); OpenReceivedFile(file); });
-        ShowTask(CheckGlyph, Green, "Downloaded " + name, $"{name} · {SizeText(download.Bytes)}", null,
-                 open, ("Show", () => { HideTask(); Try(() => _shell.Reveal(file)); }));
+        if (SecurityGuards.IsDangerousOpenExtension(file))
+        {
+            ShowTask(CheckGlyph, Green, L10n.T("Downloaded"), $"{name} · {SizeText(download.Bytes)}", null,
+                     (L10n.T("Show"), () => { HideTask(); Try(() => _shell.Reveal(file)); }),
+                     ("OK", HideTask));
+        }
+        else
+        {
+            ShowTask(CheckGlyph, Green, L10n.T("Downloaded"), $"{name} · {SizeText(download.Bytes)}", null,
+                     (L10n.T("Open"), () => { HideTask(); Try(() => _shell.Open(file)); }),
+                     (L10n.T("Show"), () => { HideTask(); Try(() => _shell.Reveal(file)); }));
+        }
         _taskHide.Interval = TimeSpan.FromSeconds(6);
         _taskHide.Start();
-    }
-
-    /// <summary>Received programs, scripts and shortcuts are kept, but never launched from a completion prompt.</summary>
-    void OpenReceivedFile(string path)
-    {
-        if (FileTransfer.IsDangerousToOpen(path)) { Try(() => _shell.Reveal(path)); return; }
-        Try(() => _shell.Open(path));
     }
 
     static void Try(Action action)
@@ -157,7 +157,7 @@ public sealed partial class NotchWindow
             var shown = _download;
             long bytes = running.Count > 1 ? running.Sum(d => d.Bytes) : shown.Bytes;
             double speed = running.Count > 1 ? running.Sum(d => d.BytesPerSecond) : shown.BytesPerSecond;
-            _downloadName.Text = _downloadRowName.Text = running.Count > 1 ? $"{running.Count} downloads"
+            _downloadName.Text = _downloadRowName.Text = running.Count > 1 ? L10n.Format("{0} downloads", running.Count)
                                                        : shown.Name.Length > 0 ? shown.Name : "Downloading…";
             _downloadSize.Text = _downloadRowSize.Text = speed >= 1024 ? $"{SizeText(bytes)} · {SizeText((long)speed)}/s" : SizeText(bytes);
         }

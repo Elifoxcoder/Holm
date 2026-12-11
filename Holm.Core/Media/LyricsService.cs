@@ -2,8 +2,11 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -16,20 +19,33 @@ public sealed record LyricLine(TimeSpan Time, string Text);
 public sealed record SyncedLyrics(string TrackKey, IReadOnlyList<LyricLine> Lines);
 
 /// <summary>
-/// Fetches genuine time-synced (LRC) lyrics from LRCLIB.net with millisecond timestamps.
+/// Fetches genuine time-synced (LRC) lyrics from LRCLIB (https://lrclib.net) with millisecond timestamps.
 /// Never falls back to fake duration-based interpolation when synced timestamps are unavailable.
 /// </summary>
 public static class LyricsService
 {
+    const int MaxResponseBytes = 512 * 1024;
+    const int MaxCacheEntries = 64;
+    const int MaxLines = 2000;
+
     static readonly HttpClient Http = CreateClient();
     static readonly ConcurrentDictionary<string, SyncedLyrics?> Cache = new(StringComparer.OrdinalIgnoreCase);
-    static readonly Regex TimestampRegex = new(@"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]", RegexOptions.Compiled);
-    static readonly Regex SuffixNoiseRegex = new(@"\s*[\(\[](?:feat\.?|ft\.?|remaster(?:ed)?|live|deluxe|radio edit|bonus track|explicit|clean|version)[^\)\]]*[\)\]]|\s+-\s+(?:remaster(?:ed)?|live|single version|radio edit|feat\.?).*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // Linear time (NonBacktracking) instead of a 250 ms timeout, which a busy PC hit: titles stayed uncleaned, lyrics missing.
+    static readonly Regex TimestampRegex = new(
+        @"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]",
+        RegexOptions.NonBacktracking);
+    static readonly Regex SuffixNoiseRegex = new(
+        @"\s*[\(\[](?:feat\.?|ft\.?|remaster(?:ed)?|live|deluxe|radio edit|bonus track|explicit|clean|version)[^\)\]]*[\)\]]|\s+-\s+(?:remaster(?:ed)?|live|single version|radio edit|feat\.?).*$",
+        RegexOptions.IgnoreCase | RegexOptions.NonBacktracking);
 
     static HttpClient CreateClient()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("HolyNotch/2.5 (https://holynotch.elifox.ch)");
+        var client = new HttpClient(SecurityGuards.CreateSafeHttpHandler(allowRedirects: false))
+        {
+            Timeout = TimeSpan.FromSeconds(8),
+            MaxResponseContentBufferSize = MaxResponseBytes,
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("HolyNotch/2.9 (+https://holynotch.elifox.ch)");
         return client;
     }
 
@@ -38,8 +54,9 @@ public static class LyricsService
 
     public static string CleanTitle(string title)
     {
-        string cleaned = SuffixNoiseRegex.Replace(title ?? "", "").Trim();
-        return cleaned.Length > 0 ? cleaned : (title ?? "").Trim();
+        string raw = title ?? "";
+        string cleaned = SuffixNoiseRegex.Replace(raw, "").Trim();
+        return cleaned.Length > 0 ? cleaned : raw.Trim();
     }
 
     /// <summary>
@@ -74,8 +91,11 @@ public static class LyricsService
                     else ms = int.Parse(frac[..3], CultureInfo.InvariantCulture);
                 }
                 lines.Add(new LyricLine(new TimeSpan(0, 0, mins, secs, ms), text));
+                if (lines.Count >= MaxLines) break;
             }
+            if (lines.Count >= MaxLines) break;
         }
+
         if (lines.Count < 2) return null;
         lines.Sort((a, b) => a.Time.CompareTo(b.Time));
         return lines;
@@ -83,7 +103,7 @@ public static class LyricsService
 
     /// <summary>
     /// Finds the active lyric line index and normalized progress [0..1] within that line at <paramref name="position"/>.
-    /// Uses a 120ms lookahead so transitions feel crisp on the beat.
+    /// Uses a 120 ms lookahead so transitions feel crisp on the beat.
     /// </summary>
     public static (int Index, double LineProgress) FindActive(IReadOnlyList<LyricLine> lines, TimeSpan position, TimeSpan trackDuration)
     {
@@ -104,7 +124,7 @@ public static class LyricsService
             ? lines[idx + 1].Time
             : (trackDuration > start ? trackDuration : start + TimeSpan.FromSeconds(5));
         double spanMs = Math.Max(400, (end - start).TotalMilliseconds);
-        // Slightly faster word sweep (finish highlighting ~88% into the line window, like Apple Music)
+        // Slightly faster word sweep so the last word finishes just before the next line begins.
         double progress = Math.Clamp((effective - start).TotalMilliseconds / (spanMs * 0.88), 0, 1);
         return (idx, progress);
     }
@@ -121,7 +141,7 @@ public static class LyricsService
             // 1. Exact lookup via /api/get
             result = await TryGetExactAsync(key, title.Trim(), artist.Trim(), album?.Trim(), duration, ct).ConfigureAwait(false);
 
-            // 2. Fallback to /api/search with original & cleaned title (still strictly requiring syncedLyrics!)
+            // 2. Fallback to /api/search with cleaned title (still strictly requiring syncedLyrics)
             if (result == null)
             {
                 string clean = CleanTitle(title);
@@ -131,64 +151,112 @@ public static class LyricsService
         catch (OperationCanceledException) { throw; }
         catch (Exception ex) { Diag.Log("Lyrics fetch: " + ex.Message); return null; }
 
-        if (Cache.Count > 64) Cache.Clear();
+        if (Cache.Count >= MaxCacheEntries) Cache.Clear();
         Cache[key] = result;
         return result;
     }
 
-    static async Task<SyncedLyrics?> TryGetExactAsync(string key, string title, string artist, string? album, TimeSpan duration, CancellationToken ct)
+    internal static string BuildGetUrl(string title, string artist, string? album, TimeSpan duration)
     {
         var query = $"track_name={Uri.EscapeDataString(title)}&artist_name={Uri.EscapeDataString(artist)}";
         if (!string.IsNullOrWhiteSpace(album)) query += $"&album_name={Uri.EscapeDataString(album)}";
         if (duration.TotalSeconds >= 5) query += $"&duration={(int)Math.Round(duration.TotalSeconds)}";
+        return "https://lrclib.net/api/get?" + query;
+    }
 
-        using var res = await Http.GetAsync("https://lrclib.net/api/get?" + query, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) return null;
-        string json = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(json);
-        if (doc.RootElement.TryGetProperty("syncedLyrics", out var syncedEl) && syncedEl.ValueKind == JsonValueKind.String)
+    internal static string BuildSearchUrl(string title, string artist)
+    {
+        // Take primary artist if multiple are comma/semicolon/ampersand separated
+        string primaryArtist = artist.Split(new[] { ',', ';', '&' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? artist;
+        var query = $"track_name={Uri.EscapeDataString(title)}&artist_name={Uri.EscapeDataString(primaryArtist)}";
+        return "https://lrclib.net/api/search?" + query;
+    }
+
+    internal static SyncedLyrics? ParseExactResponse(string key, string json)
+    {
+        try
         {
-            var parsed = ParseLrc(syncedEl.GetString());
-            if (parsed != null) return new SyncedLyrics(key, parsed);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("syncedLyrics", out var syncedEl)
+                && syncedEl.ValueKind == JsonValueKind.String)
+            {
+                var parsed = ParseLrc(syncedEl.GetString());
+                if (parsed != null) return new SyncedLyrics(key, parsed);
+            }
         }
+        catch (JsonException) { }
         return null;
+    }
+
+    internal static SyncedLyrics? ParseSearchResponse(string key, string json, TimeSpan duration)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+
+            IReadOnlyList<LyricLine>? bestLines = null;
+            double bestDiff = double.MaxValue;
+            double targetSec = duration.TotalSeconds;
+
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                if (!item.TryGetProperty("syncedLyrics", out var syncedEl) || syncedEl.ValueKind != JsonValueKind.String) continue;
+                var parsed = ParseLrc(syncedEl.GetString());
+                if (parsed == null) continue;
+
+                double diff = 0;
+                if (targetSec >= 5 && item.TryGetProperty("duration", out var durEl) && durEl.TryGetDouble(out double d))
+                    diff = Math.Abs(d - targetSec);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    bestLines = parsed;
+                    if (diff <= 1.5) break;
+                }
+            }
+            // Only accept if duration is reasonably close (or unknown) so we never show wrong-version timestamps
+            if (bestLines != null && (targetSec < 5 || bestDiff <= 12))
+                return new SyncedLyrics(key, bestLines);
+        }
+        catch (JsonException) { }
+        return null;
+    }
+
+    static async Task<SyncedLyrics?> TryGetExactAsync(string key, string title, string artist, string? album, TimeSpan duration, CancellationToken ct)
+    {
+        using var res = await Http.GetAsync(BuildGetUrl(title, artist, album, duration), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound) return null;
+        if (!res.IsSuccessStatusCode) throw new HttpRequestException($"LRCLIB returned {(int)res.StatusCode}.");
+        string? json = await ReadBoundedStringAsync(res, ct).ConfigureAwait(false);
+        return json == null ? null : ParseExactResponse(key, json);
     }
 
     static async Task<SyncedLyrics?> TrySearchAsync(string key, string title, string artist, TimeSpan duration, CancellationToken ct)
     {
-        // Take primary artist if multiple are comma/semicolon separated
-        string primaryArtist = artist.Split(new[] { ',', ';', '&' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? artist;
-        var query = $"track_name={Uri.EscapeDataString(title)}&artist_name={Uri.EscapeDataString(primaryArtist)}";
+        using var res = await Http.GetAsync(BuildSearchUrl(title, artist), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound) return null;
+        if (!res.IsSuccessStatusCode) throw new HttpRequestException($"LRCLIB returned {(int)res.StatusCode}.");
+        string? json = await ReadBoundedStringAsync(res, ct).ConfigureAwait(false);
+        return json == null ? null : ParseSearchResponse(key, json, duration);
+    }
 
-        using var res = await Http.GetAsync("https://lrclib.net/api/search?" + query, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) return null;
-        string json = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(json);
-        if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
-
-        IReadOnlyList<LyricLine>? bestLines = null;
-        double bestDiff = double.MaxValue;
-        double targetSec = duration.TotalSeconds;
-
-        foreach (var item in doc.RootElement.EnumerateArray())
+    static async Task<string?> ReadBoundedStringAsync(HttpResponseMessage res, CancellationToken ct)
+    {
+        if (res.Content.Headers.ContentLength > MaxResponseBytes) return null;
+        await using var input = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var copy = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        int total = 0;
+        int read;
+        while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
         {
-            if (!item.TryGetProperty("syncedLyrics", out var syncedEl) || syncedEl.ValueKind != JsonValueKind.String) continue;
-            var parsed = ParseLrc(syncedEl.GetString());
-            if (parsed == null) continue;
-
-            double diff = 0;
-            if (targetSec >= 5 && item.TryGetProperty("duration", out var durEl) && durEl.TryGetDouble(out double d))
-                diff = Math.Abs(d - targetSec);
-            if (diff < bestDiff)
-            {
-                bestDiff = diff;
-                bestLines = parsed;
-                if (diff <= 1.5) break;
-            }
+            total += read;
+            if (total > MaxResponseBytes) return null;
+            copy.Write(buffer, 0, read);
         }
-        // Only accept if duration is reasonably close (or unknown) so we never show wrong-version timestamps
-        if (bestLines != null && (targetSec < 5 || bestDiff <= 12))
-            return new SyncedLyrics(key, bestLines);
-        return null;
+        return total == 0 ? null : Encoding.UTF8.GetString(copy.GetBuffer(), 0, (int)copy.Length);
     }
 }

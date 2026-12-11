@@ -81,6 +81,7 @@ public sealed partial class NotchWindow : Window
         InitDevices(platform);
         InitClipboard(platform);
         InitColorPicker(platform);
+        InitTotp(platform);
         InitMixer(platform);
         InitDownloads(platform);
         InitDiskSpace();
@@ -89,6 +90,7 @@ public sealed partial class NotchWindow : Window
         InitMediaKeys(platform);
         InitWeather(platform);
         _sound = platform.Sound;
+        _callMedia = platform.CallMedia;
         InitHotKey(platform);
         InitClickAway(platform);
         InitFullscreen(platform);
@@ -127,12 +129,12 @@ public sealed partial class NotchWindow : Window
         InitMessages(platform);
         InitBeam(platform);
         InitHub();
-        InitTotp();
         InitAchievements();
         InitVerity();
         InitAccount();
         InitActivity();
         InitStreaming();
+        InitVideoCalls();
         InitSendLater();
         InitUpdates();
         BuildFocumon();
@@ -169,6 +171,8 @@ public sealed partial class NotchWindow : Window
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
+        // Avalonia raises Opened on every Show(), also after the Hide() for a fullscreen app: start everything once.
+        if (_opened) return;
         _opened = true;
         if (TryGetPlatformHandle() is { } handle) _platform.MakeOverlay(handle.Handle);
         FitToScreen();
@@ -208,15 +212,17 @@ public sealed partial class NotchWindow : Window
         _trimTimer.Start();
         _audio.Start();
         _ = _media.StartAsync();
-        Program.WakeRunningInstance = () => Dispatcher.UIThread.Post(() => OpenSettings());
+        Program.WakeRunningInstance = () => Dispatcher.UIThread.Post(OpenSettings);
         if (Program.JustInstalled)
-            DispatcherTimer.RunOnce(() => ShowPeek("", "HolyNotch installed", "In Start Menu & Desktop", GreenBrush, seconds: 5), TimeSpan.FromMilliseconds(600));
+            DispatcherTimer.RunOnce(() => ShowPeek("", L10n.T("HolyNotch installed"), L10n.T("In Start Menu & Desktop"), GreenBrush, seconds: 5), TimeSpan.FromMilliseconds(600));
         StartSelfTest();
     }
 
     protected override void OnClosed(EventArgs e)
     {
+        Program.WakeRunningInstance = null;
         _opened = false;
+        _snowfall?.SetScene(default);
         _animationTiming?.Dispose();
         _animationTiming = null;
         HideMixer();
@@ -230,6 +236,9 @@ public sealed partial class NotchWindow : Window
         _mediaKeys.Stop();
         _weatherClosed = true;
         _locationCancel?.Cancel();
+        _placeSuggest?.Cancel();
+        _fade?.Stop();
+        _fade = null;
         _hotKey.Stop();
         _clickAway.Watch(false);
         StopScreenshots();
@@ -330,12 +339,14 @@ public sealed partial class NotchWindow : Window
         // Minimize when idle: a small pill without shoulders while nothing is going on.
         bool mini = browserMini || (target == NotchState.Idle && _settings.MiniIdle && SensorsInUse.Count == 0);
         double w, h, r;
+        RefreshWinter(WinterNow, target);
         switch (target)
         {
             case NotchState.Expanded:
                 _expandedView.IsVisible = true;
                 ShowQuietNote();
                 if (_clockPanel.IsVisible) ShowToday();
+                if (_lyricsCard.IsVisible) TickLyrics();
                 SpaceHome();
                 // A page that just changed (rows added, a longer note) is still waiting for layout, and measuring
                 // only the top would hand back its old size: lay out first.
@@ -410,6 +421,7 @@ public sealed partial class NotchWindow : Window
                 _volumePeek = false;
                 _volumeTimer.Stop();
                 UpdateLive();
+                ReadPower(); // fresh, not the last value Windows or UPower announced
                 RefreshDevices();
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -423,6 +435,7 @@ public sealed partial class NotchWindow : Window
         }
         UpdateBackdrop();
         UpdateEqualizer();
+        UpdateLyricsTimerState();
         ShowSky();
         ShowVerity();
     }
@@ -432,7 +445,7 @@ public sealed partial class NotchWindow : Window
 
     double CollapsedScale => Math.Clamp(_settings.CollapsedScale, 0.7, 1.5);
     double ExpandedScale => Math.Clamp(_settings.ExpandedScale, 0.7, 1.5);
-    double CurrentExpandedWidth => Math.Clamp(_settings.ExpandedWidth > 0 ? _settings.ExpandedWidth : ExpandedWidth, 420, 820);
+    double CurrentExpandedWidth => AppSettings.ClampExpandedWidth(_settings.ExpandedWidth);
 
     void FitWindowWidth(double width)
     {

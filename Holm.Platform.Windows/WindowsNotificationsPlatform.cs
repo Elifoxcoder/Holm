@@ -22,8 +22,6 @@ namespace Holm.Platform.Windows;
 /// </summary>
 public sealed class WindowsNotificationsPlatform : INotificationsPlatform
 {
-    const int MaxLogoBytes = 1024 * 1024;
-
     UserNotificationListener? _listener;
     FileSystemWatcher? _watcher;
     Timer? _poll, _settle;
@@ -189,17 +187,29 @@ public sealed class WindowsNotificationsPlatform : INotificationsPlatform
         }
     }
 
+    const int MaxLogoBytes = 1024 * 1024;
+
     async Task LoadLogoAsync(UserNotification notification, string appId)
     {
         try
         {
             var logo = notification.AppInfo?.DisplayInfo?.GetLogo(new global::Windows.Foundation.Size(64, 64));
             if (logo == null) return;
-            using var stream = await logo.OpenReadAsync();
-            using var input = stream.AsStreamForRead();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            byte[] bytes = await BoundedIo.ReadAllBytesAsync(input, MaxLogoBytes, timeout.Token);
-            if (bytes.Length > 0) _logos[appId] = bytes;
+            using var stream = await logo.OpenReadAsync().AsTask(timeout.Token).ConfigureAwait(false);
+            if (stream.Size > (ulong)MaxLogoBytes) return;
+            using var input = stream.AsStreamForRead();
+            using var copy = new MemoryStream();
+            var buffer = new byte[16 * 1024];
+            int total = 0;
+            int read;
+            while ((read = await input.ReadAsync(buffer, timeout.Token).ConfigureAwait(false)) > 0)
+            {
+                total += read;
+                if (total > MaxLogoBytes) return;
+                copy.Write(buffer, 0, read);
+            }
+            if (total > 0) _logos[appId] = copy.ToArray();
         }
         catch (Exception ex) { Diag.Log("Logo unavailable: " + ex.Message); }
     }

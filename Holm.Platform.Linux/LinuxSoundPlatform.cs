@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using Holm.Platform;
-using WinNotch;
 
 namespace Holm.Platform.Linux;
 
@@ -19,8 +18,10 @@ public sealed class LinuxSoundPlatform : ISoundPlatform
         "/usr/share/sounds/freedesktop/stereo/complete.oga",
         "/usr/share/sounds/freedesktop/stereo/bell.oga",
     };
+    readonly object _gate = new();
     string? _wavFile;
     byte[]? _wavFor;
+    bool _exitHooked;
 
     public void PlayAlarm()
     {
@@ -61,45 +62,54 @@ public sealed class LinuxSoundPlatform : ISoundPlatform
     {
         try
         {
-            // The players want a file: keep one random, exclusive file in Holm's private per-user folder.
-            if (!ReferenceEquals(wav, _wavFor) || _wavFile == null || !File.Exists(_wavFile))
+            string file;
+            string? oldFile = null;
+            lock (_gate)
             {
-                _wavFile = CreateWav(wav);
-                _wavFor = wav;
+                // The players want a file: the app's sound is written once to a 0700 user-private folder with 0600 mode.
+                if (!ReferenceEquals(wav, _wavFor) || _wavFile == null || !LinuxFileChecks.IsRegularFile(_wavFile, 16 * 1024 * 1024))
+                {
+                    oldFile = _wavFile;
+                    string dir = WinNotch.SecurityGuards.GetPrivateTempDirectory("Sound");
+                    string created;
+                    using (var stream = WinNotch.SecurityGuards.CreatePrivateTempFile(dir, ".wav", out created, prefix: "sound-"))
+                    {
+                        stream.Write(wav, 0, wav.Length);
+                    }
+                    _wavFile = created;
+                    _wavFor = wav;
+                    if (!_exitHooked)
+                    {
+                        _exitHooked = true;
+                        AppDomain.CurrentDomain.ProcessExit += (_, _) => CleanupCachedWav();
+                    }
+                }
+                file = _wavFile;
             }
-            if (!Play(_wavFile, oggOnly: false, deleteAfter: true))
+            if (oldFile != null && oldFile != file)
             {
-                try { File.Delete(_wavFile); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-                _wavFile = null;
+                _ = System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(10)).ContinueWith(_ =>
+                {
+                    try { if (File.Exists(oldFile)) File.Delete(oldFile); } catch { }
+                }, System.Threading.Tasks.TaskScheduler.Default);
             }
+            Play(file, oggOnly: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    internal static string CreateWav(byte[] wav)
+    void CleanupCachedWav()
     {
-        const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-        const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        string folder = Path.Combine(Diag.Folder, "tmp");
-        if (OperatingSystem.IsLinux())
+        string? file;
+        lock (_gate) { file = _wavFile; _wavFile = null; _wavFor = null; }
+        if (file != null)
         {
-            Directory.CreateDirectory(folder, PrivateDirectory);
-            File.SetUnixFileMode(folder, PrivateDirectory);
+            try { if (File.Exists(file)) File.Delete(file); } catch { }
         }
-        else Directory.CreateDirectory(folder);
-        string file = Path.Combine(folder, "sound-" + Guid.NewGuid().ToString("N") + ".wav");
-        var options = new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, BufferSize = 4096,
-        };
-        if (OperatingSystem.IsLinux()) options.UnixCreateMode = PrivateFile;
-        using (var stream = new FileStream(file, options)) stream.Write(wav, 0, wav.Length);
-        if (OperatingSystem.IsLinux()) File.SetUnixFileMode(file, PrivateFile);
-        return file;
     }
 
     /// <summary>The first player that is installed; aplay can't play Ogg, so it is skipped for those.</summary>
-    static bool Play(string file, bool oggOnly, bool deleteAfter = false)
+    static bool Play(string file, bool oggOnly)
     {
         foreach (string player in Players)
         {
@@ -110,28 +120,15 @@ public sealed class LinuxSoundPlatform : ISoundPlatform
                 var start = new ProcessStartInfo(exe) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true };
                 if (player == "aplay") start.ArgumentList.Add("-q");
                 start.ArgumentList.Add(file);
-                var process = Process.Start(start);
+                using var process = Process.Start(start);
                 if (process == null) continue;
                 _ = process.StandardOutput.ReadToEndAsync();
                 _ = process.StandardError.ReadToEndAsync();
-                if (deleteAfter) _ = DeleteAfterAsync(process, file);
-                else process.Dispose();
                 return true; // it plays on by itself
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { }
         }
         return false;
-    }
-
-    static async System.Threading.Tasks.Task DeleteAfterAsync(System.Diagnostics.Process process, string file)
-    {
-        try { await process.WaitForExitAsync(); }
-        catch (Exception ex) when (ex is System.InvalidOperationException or System.ComponentModel.Win32Exception) { }
-        finally
-        {
-            process.Dispose();
-            try { File.Delete(file); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        }
     }
 
     static string? Find(string name)

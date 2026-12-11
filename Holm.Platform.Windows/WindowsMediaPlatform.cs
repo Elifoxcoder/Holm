@@ -16,8 +16,6 @@ namespace Holm.Platform.Windows;
 /// </summary>
 public sealed class WindowsMediaPlatform : IMediaPlatform
 {
-    const int MaxCoverBytes = 8 * 1024 * 1024;
-
     static readonly Dictionary<string, string> KnownApps = new(StringComparer.OrdinalIgnoreCase)
     {
         ["chrome"] = "Chrome", ["msedge"] = "Edge", ["firefox"] = "Firefox", ["308046B0AF4A39CB"] = "Firefox",
@@ -154,25 +152,43 @@ public sealed class WindowsMediaPlatform : IMediaPlatform
         catch { return null; }
     }
 
+    const int MaxCoverBytes = 8 * 1024 * 1024;
+    static readonly TimeSpan CoverReadTimeout = TimeSpan.FromSeconds(10);
+
     public async Task<byte[]?> ReadCoverAsync()
     {
         try
         {
+            using var timeout = new CancellationTokenSource(CoverReadTimeout);
             var thumbnail = _properties?.Thumbnail;
             if (thumbnail == null && _session != null)
             {
-                try { _properties = await _session.TryGetMediaPropertiesAsync(); } catch { }
+                try { _properties = await _session.TryGetMediaPropertiesAsync().AsTask(timeout.Token); } catch { }
                 thumbnail = _properties?.Thumbnail;
             }
             if (thumbnail == null) return null;
-            using var stream = await thumbnail.OpenReadAsync();
+            using var stream = await thumbnail.OpenReadAsync().AsTask(timeout.Token);
+            if (stream.Size > (ulong)MaxCoverBytes) return null;
             try { stream.Seek(0); } catch { }
             using var input = stream.AsStreamForRead();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            byte[] bytes = await BoundedIo.ReadAllBytesAsync(input, MaxCoverBytes, timeout.Token);
-            return bytes.Length == 0 ? null : bytes;
+            return await ReadBoundedAsync(input, MaxCoverBytes, timeout.Token).ConfigureAwait(false);
         }
         catch { return null; }
+    }
+
+    static async Task<byte[]?> ReadBoundedAsync(Stream input, int maxBytes, CancellationToken ct)
+    {
+        using var copy = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        int total = 0;
+        int read;
+        while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            total += read;
+            if (total > maxBytes) return null;
+            copy.Write(buffer, 0, read);
+        }
+        return total == 0 ? null : copy.ToArray();
     }
 
     public async void PlayPause() { try { if (_session != null) await _session.TryTogglePlayPauseAsync(); } catch { } }

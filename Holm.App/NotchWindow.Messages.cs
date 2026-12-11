@@ -113,21 +113,23 @@ public sealed partial class NotchWindow
         compactRight.Children.Add(_verityCompact);
         compactRight.Children.Add(_mediaBadgeLogos);
         compactRight.Children.Add(_mediaBadge);
+        compactRight.Children.Add(_compactTimerCandle);
         compactRight.Children.Add(_compactTimer);
         compactRight.Children.Add(_eqPanel);
         _compactView.Children.Add(compactRight);
 
         var clearLabel = new StackPanel { Orientation = Orientation.Horizontal };
         clearLabel.Children.Add(new TextBlock { Text = "", FontFamily = IconFont, FontSize = 12, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center });
-        clearLabel.Children.Add(new TextBlock { Text = "Clear all", FontSize = 11, Foreground = Dim, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+        clearLabel.Children.Add(new TextBlock { Text = L10n.T("Clear all"), FontSize = 11, Foreground = Dim, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
         _clearNotificationsBtn = new NotchButton(clearLabel)
         {
             Rest = Look.InkA(0x14), CornerRadius = new CornerRadius(Look.Pick(3, 5)), Height = 24, Padding = new Thickness(6, 0),
             HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0), IsVisible = false,
         };
-        ToolTip.SetTip(_clearNotificationsBtn, "Clear message notifications");
+        ToolTip.SetTip(_clearNotificationsBtn, L10n.T("Clear message notifications"));
         _clearNotificationsBtn.Click += () =>
         {
+            HoldOpenAfterUiRebuild();
             _chat.MarkRead();
             _messages = _chat.Messages;
             _peekActive = false;
@@ -236,11 +238,12 @@ public sealed partial class NotchWindow
     {
         _clearNotificationsBtn.IsVisible = _messages.Count > 0;
         int count = _messages.Sum(m => m.Count) + (HasUpdateNotification ? 1 : 0);
-        string totalText = count > 99 ? "99+" : count.ToString(CultureInfo.InvariantCulture);
         bool showClosed = _settings.ClosedNotchMessages;
-        _badgeText.Text = _mediaBadgeText.Text = totalText;
-        _mediaBadge.IsVisible = showClosed && count > 0;
-        _mediaBadgeLogos.IsVisible = showClosed && count > 0;
+        int closedCount = (showClosed ? _messages.Sum(m => m.Count) : 0) + (HasUpdateNotification ? 1 : 0);
+        string closedText = closedCount > 99 ? "99+" : closedCount.ToString(CultureInfo.InvariantCulture);
+        _badgeText.Text = _mediaBadgeText.Text = closedText;
+        _mediaBadge.IsVisible = closedCount > 0;
+        _mediaBadgeLogos.IsVisible = closedCount > 0;
         _badgeLogoList.Children.Clear();
         _mediaBadgeLogos.Children.Clear();
         _messageRows.Children.Clear();
@@ -260,13 +263,10 @@ public sealed partial class NotchWindow
             .OrderByDescending(g => g.Latest.Time)
             .ToList();
 
-        if (!Look.Instrument) // the instrument look shows only the count; the open notch says which apps wrote
+        if (!Look.Instrument && showClosed) // the instrument look shows only the count; the open notch says which apps wrote
         {
-            if (showClosed)
-            {
-                PopulateAppLogos(_badgeLogoList, groups.Select(g => g.App), BadgeLogoSize);
-                PopulateAppLogos(_mediaBadgeLogos, groups.Select(g => g.App), MediaBadgeLogoSize);
-            }
+            PopulateAppLogos(_badgeLogoList, groups.Select(g => g.App), BadgeLogoSize);
+            PopulateAppLogos(_mediaBadgeLogos, groups.Select(g => g.App), MediaBadgeLogoSize);
         }
         AddUpdateNotification();
         _mediaBadge.Background = _badgePill.Background = RedBrush;
@@ -277,7 +277,7 @@ public sealed partial class NotchWindow
             var message = group.Display;
             int appCount = group.Messages.Sum(m => m.Count);
             string title = !string.IsNullOrWhiteSpace(message.Title) ? message.Title : app?.Name ?? group.App;
-            string text = message.CountOnly && string.IsNullOrWhiteSpace(message.Text) ? $"{appCount} unread" : message.Text;
+            string text = message.CountOnly && string.IsNullOrWhiteSpace(message.Text) ? L10n.Format("{0} unread", appCount) : message.Text;
 
             var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
             row.Children.Add(AppLogo(group.App, 28));
@@ -302,7 +302,7 @@ public sealed partial class NotchWindow
             var button = NotchButton.Row(row);
             row.HorizontalAlignment = HorizontalAlignment.Stretch; // the count at the right edge
             button.Margin = new Thickness(0, 0, 0, 8);
-            ToolTip.SetTip(button, "Open " + (app?.Name ?? group.App));
+            ToolTip.SetTip(button, L10n.T("Open ") + (app?.Name ?? group.App));
             var latest = message;
             button.Click += () => OpenMessage(latest);
             _messageRows.Children.Add(DismissibleNotification(button, () => _chat.MarkRead(group.App), pill));
@@ -323,7 +323,7 @@ public sealed partial class NotchWindow
             else if (app.OpenUri != null) { _shell.Open(app.OpenUri); opened = true; }
         }
         catch (Exception ex) { Diag.Log("Open messenger: " + ex.GetType().Name); }
-        if (!opened) ShowPeek("", "Can't open " + app.Name, "", null);
+        if (!opened) ShowPeek("", L10n.T("Can't open ") + app.Name, "", null);
     }
 
     /// <summary>The row, with a close button that takes the count's place while the pointer is over it.</summary>
@@ -340,11 +340,11 @@ public sealed partial class NotchWindow
             Width = 26, Height = 26, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 7, 8), Opacity = 0, IsHitTestVisible = false,
         };
-        ToolTip.SetTip(close, "Dismiss notification");
+        ToolTip.SetTip(close, L10n.T("Dismiss notification"));
         host.Children.Add(close);
         host.PointerEntered += (_, _) => { close.Opacity = 1; close.IsHitTestVisible = true; if (badge != null) badge.Opacity = 0; };
         host.PointerExited += (_, _) => { close.Opacity = 0; close.IsHitTestVisible = false; if (badge != null) badge.Opacity = 1; };
-        close.Click += dismiss;
+        close.Click += () => { HoldOpenAfterUiRebuild(); dismiss(); };
         return host;
     }
 
@@ -413,7 +413,7 @@ public sealed partial class NotchWindow
 
     // ───────────── quiet hours ─────────────
 
-    const string MutePopOutsLabel = "Mute pop-outs";
+    static string MutePopOutsLabel => L10n.T("Mute pop-outs");
     static readonly string[] QuietStarts = { "20:00", "21:00", "22:00", "23:00", "00:00" };
     static readonly string[] QuietEnds = { "05:00", "06:00", "07:00", "08:00", "09:00" };
 
@@ -429,20 +429,20 @@ public sealed partial class NotchWindow
     {
         bool quiet = QuietNow;
         _quietNote.IsVisible = quiet || _settings.MutePopOuts;
-        if (_settings.MutePopOuts) _quietNote.Text = "Pop-outs muted · right-click to switch back on";
-        else if (quiet) _quietNote.Text = _settings.QuietVips.Count > 0 ? $"Quiet until {_settings.QuietUntil} · VIPs still pop out" : $"Quiet until {_settings.QuietUntil}";
+        if (_settings.MutePopOuts) _quietNote.Text = L10n.T("Pop-outs muted · right-click to switch back on");
+        else if (quiet) _quietNote.Text = _settings.QuietVips.Count > 0 ? L10n.Format("Quiet until {0} · VIPs still pop out", _settings.QuietUntil) : L10n.Format("Quiet until {0}", _settings.QuietUntil);
     }
 
     void FillQuietMenu(MenuItem menu)
     {
         menu.Items.Clear();
-        var on = new MenuItem { Header = "Quiet hours", ToggleType = MenuItemToggleType.CheckBox, IsChecked = _settings.QuietHours, StaysOpenOnClick = true };
+        var on = new MenuItem { Header = L10n.T("Quiet hours"), ToggleType = MenuItemToggleType.CheckBox, IsChecked = _settings.QuietHours, StaysOpenOnClick = true };
         on.Click += (_, _) => { _settings.QuietHours = !_settings.QuietHours; on.IsChecked = _settings.QuietHours; SaveQuiet(); };
         menu.Items.Add(on);
-        menu.Items.Add(TimeChoices("From", QuietStarts, () => _settings.QuietFrom, t => _settings.QuietFrom = t));
-        menu.Items.Add(TimeChoices("Until", QuietEnds, () => _settings.QuietUntil, t => _settings.QuietUntil = t));
+        menu.Items.Add(TimeChoices(L10n.T("From"), QuietStarts, () => _settings.QuietFrom, t => _settings.QuietFrom = t));
+        menu.Items.Add(TimeChoices(L10n.T("Until"), QuietEnds, () => _settings.QuietUntil, t => _settings.QuietUntil = t));
         menu.Items.Add(new Separator());
-        menu.Items.Add(new MenuItem { Header = "Still pop out:", IsEnabled = false });
+        menu.Items.Add(new MenuItem { Header = L10n.T("Still pop out:"), IsEnabled = false });
         foreach (var app in Messengers.All) menu.Items.Add(VipChoice(app.Name, QuietHours.AppPrefix + app.Key));
         // Who wrote lately, and whoever was let through before, so they can be taken off again.
         var people = QuietHours.RecentPeople(_chat.Messages.Where(m => !m.CountOnly).Select(m => (m.Title, m.Time)));
@@ -506,7 +506,7 @@ public sealed partial class NotchWindow
     void FillMessagesMenu(MenuItem menu)
     {
         menu.Items.Clear();
-        var all = new MenuItem { Header = "Show messages", ToggleType = MenuItemToggleType.CheckBox, IsChecked = _settings.Messages };
+        var all = new MenuItem { Header = L10n.T("Show messages"), ToggleType = MenuItemToggleType.CheckBox, IsChecked = _settings.Messages };
         all.Click += async (_, _) =>
         {
             _settings.Messages = !_settings.Messages;

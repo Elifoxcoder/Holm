@@ -18,10 +18,10 @@ public sealed partial class NotchWindow
     readonly DispatcherTimer _wipeTimer = new() { Interval = ClipboardWipe.After };
     uint _clipSequence;
 
-    /// <summary>The clipboard is watched while the history, the password wipe, Beam (copied codes) or screenshots need it.</summary>
+    /// <summary>The clipboard is watched while the history, the password wipe, Beam (copied codes), screenshots or the authenticator need it.</summary>
     void FollowClipboard()
     {
-        if (_settings.ClipboardHistory || _settings.ClearPasswords || _settings.Beam || _settings.Screenshots) _clipboardPlatform.Start();
+        if (_settings.ClipboardHistory || _settings.ClearPasswords || _settings.Beam || _settings.Screenshots || _settings.Totp) _clipboardPlatform.Start();
         else _clipboardPlatform.Stop();
     }
 
@@ -60,7 +60,7 @@ public sealed partial class NotchWindow
             catch (Exception ex) when (ex is not OutOfMemoryException) { await Task.Delay(30); } // another app has it open
         }
         Diag.Log(done ? "Copied password wiped" : "Copied password: clipboard busy");
-        if (done) ShowPeek(PasswordGlyph, "Password cleared from the clipboard", "", null);
+        if (done) ShowPeek(PasswordGlyph, L10n.T("Password cleared from the clipboard"), "", null);
     }
 
     void SetClearPasswords(bool on)

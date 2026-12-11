@@ -27,12 +27,17 @@ internal sealed partial class FriendsService
     /// <summary>How long the sender waits for the friend's notch to answer; older invitations are stale.</summary>
     public static readonly TimeSpan Patience = TimeSpan.FromSeconds(45);
     /// <summary>
-    /// How long a sender waits on the relay for the friend's notch. Longer than <see cref="Patience"/>, which the receiver
-    /// holds the note's age to: the note's trip through the inbox and their connection to the relay come on top of it.
+    /// How long a sender waits on the relay for the friend's notch.
     /// </summary>
     public static readonly TimeSpan SendPatience = TimeSpan.FromSeconds(40);
     /// <summary>How long a stream invitation waits for the friend to click Watch.</summary>
     public static readonly TimeSpan StreamPatience = TimeSpan.FromSeconds(60);
+    /// <summary>
+    /// How long a caller waits on the relay for the friend's notch to come (it comes when the call reaches it); a call
+    /// note older than <see cref="CallFreshSeconds"/> no longer rings, since the caller is about to give up.
+    /// </summary>
+    public static readonly TimeSpan CallPatience = TimeSpan.FromSeconds(60);
+    const long CallFreshSeconds = 30;
     /// <summary>An older "are you there?" or answer is history: it came in while Holm wasn't running.</summary>
     const long FreshSeconds = 30;
     /// <summary>A "something waits for you" note is answered this long after it was left.</summary>
@@ -66,6 +71,8 @@ internal sealed partial class FriendsService
     public event Action<Friend>? ProfileReceived;
     /// <summary>A friend wants to stream their screen to us; meet them on the relay with the secret (UI thread).</summary>
     public event Action<Friend, byte[]>? StreamOffered;
+    /// <summary>A friend is calling us (a video call); meet them on the relay with the secret (UI thread).</summary>
+    public event Action<Friend, byte[]>? CallOffered;
     /// <summary>A friend's notch told us what they're doing, or that they stopped (UI thread).</summary>
     public event Action<Friend>? ActivityChanged;
     /// <summary>What we're doing, for the friends who ask; null when there's nothing or we don't share it.</summary>
@@ -80,51 +87,8 @@ internal sealed partial class FriendsService
     public event Action<OwnDevice, PhoneStatus>? PhoneStatusReceived;
     /// <summary>Another device of this account synced a non-private clipboard text (UI thread).</summary>
     public event Action<OwnDevice, string>? OwnClipboardReceived;
-    /// <summary>A chat message from a friend: its id, text and when it was sent (Unix time; UI thread).</summary>
-    public event Action<Friend, string, string, long>? ChatReceived;
-
-    /// <summary>A GIF from a friend: the message's id, the GIF's link and when it was sent (UI thread).</summary>
-    public event Action<Friend, string, string, long>? GifReceived;
-
-    /// <summary>A friend reacted to a chat message: its id and the emoji, or null when they took it away (UI thread).</summary>
-    public event Action<Friend, string, string?>? ReactionReceived;
-
-    /// <summary>Another of our own devices sent a chat message (or GIF) to this friend (UI thread).</summary>
-    public event Action<Friend, string, string, long, string?>? OwnChatSynced;
-
-    /// <summary>Another of our own devices reacted to a message in this friend's chat (UI thread).</summary>
-    public event Action<Friend, string, string?>? OwnReactionSynced;
-
-    /// <summary>An E2E group chat invite/update arrived from a friend (UI thread).</summary>
-    public event Action<ChatGroup, string>? GroupInviteReceived;
-
-    /// <summary>An E2E-encrypted group chat message arrived: groupId, senderKey, senderName, messageId, ciphertext, sent, isGif (UI thread).</summary>
-    public event Action<string, string, string, string, string, long, bool>? GroupChatReceived;
-
-    /// <summary>A reaction in a group chat arrived: groupId, senderKey, messageId, emoji (UI thread).</summary>
-    public event Action<string, string, string, string?>? GroupReactionReceived;
-
-    /// <summary>A member left a group chat: groupId, memberKey, memberName (UI thread).</summary>
-    public event Action<string, string, string>? GroupLeaveReceived;
-
-    /// <summary>Another of our own devices sent a group chat message (UI thread).</summary>
-    public event Action<string, string, string, long, bool>? OwnGroupChatSynced;
-    /// <summary>A friend edited a 1:1 chat message (UI thread).</summary>
-    public event Action<Friend, string, string>? ChatEditReceived;
-    /// <summary>Another of our own devices edited a 1:1 chat message (UI thread).</summary>
-    public event Action<Friend, string, string>? OwnChatEditSynced;
-    /// <summary>A group member edited a group chat message (groupId, senderKey, messageId, ciphertext; UI thread).</summary>
-    public event Action<string, string, string, string>? GroupChatEditReceived;
-    /// <summary>Another of our own devices edited a group chat message (groupId, messageId, ciphertext; UI thread).</summary>
-    public event Action<string, string, string>? OwnGroupChatEditSynced;
     /// <summary>Another of our own devices sent a TOTP sync payload or query (device, entries, isQuery; UI thread).</summary>
     public event Action<OwnDevice, List<TotpEntry>, bool>? TotpSyncReceived;
-
-    /// <summary>Our public key, if an identity exists.</summary>
-    public string? MyPublicKey => Me?.PublicKey;
-
-    /// <summary>Derives a 32-byte AES-256 key for encrypting local chat history at rest.</summary>
-    public byte[]? ChatStorageKey() => Me is { } me ? ChatCrypto.DeriveStorageKey(me) : null;
 
     /// <summary>Someone used our invite code and is now a friend, without asking (UI thread).</summary>
     public event Action<Friend>? InviteAccepted;
@@ -172,7 +136,10 @@ internal sealed partial class FriendsService
         _settings = settings;
         _ui = ui;
         // An unsafe or retired saved inbox is never contacted: fall back to HolyNotch's relay.
-        if (_settings.FriendsServer != null && (!FriendIdentity.TryNormalizeServer(_settings.FriendsServer, out _) || FriendIdentity.IsRetired(_settings.FriendsServer)))
+        if (_settings.FriendsServer != null
+            && ((!AllowLoopbackServers && IsLoopbackServer(_settings.FriendsServer))
+                || !FriendIdentity.TryNormalizeServer(_settings.FriendsServer, out _)
+                || FriendIdentity.IsRetired(_settings.FriendsServer)))
         {
             _settings.FriendsServer = null;
             _settings.FriendsRelay = true;
@@ -202,7 +169,7 @@ internal sealed partial class FriendsService
     const long InviteArrivalGrace = 300;
     /// <summary>An unanswered request is forgotten after this long: the note it waits for is long gone from the server.</summary>
     const long PendingFor = 2 * 24 * 60 * 60;
-    /// <summary>Transport ids and authenticated note ids/hashes share the existing persisted list, with a hard bound.</summary>
+    /// <summary>Transport ids and authenticated note ids/hashes share the persisted list, with a hard bound (HOLM-SEC-006).</summary>
     internal const int SeenLimit = 20_000;
     /// <summary>Past acceptance window plus slack for a note whose authenticated Sent was at the future-skew boundary.</summary>
     internal const int SeenRetentionSeconds = FriendNotes.OldestSentSeconds + FriendNotes.MaxClockSkewSeconds;
@@ -365,6 +332,38 @@ internal sealed partial class FriendsService
         return true;
     }
 
+    /// <summary>Revokes an active invite code locally so future requests carrying its proof are not auto-accepted.</summary>
+    public bool RevokeInvite(string code)
+    {
+        long now = Now;
+        int changed = 0;
+        foreach (var saved in _settings.FriendInvites.Where(i => !i.Revoked && string.Equals(i.Code, code, StringComparison.OrdinalIgnoreCase)))
+        {
+            saved.Revoked = true;
+            saved.RevokedAt = now;
+            changed++;
+        }
+        if (changed == 0) return false;
+        _settings.Save();
+        InvitesChanged?.Invoke();
+        return true;
+    }
+
+    /// <summary>Revokes all active invite codes locally.</summary>
+    public void RevokeAllInvites()
+    {
+        long now = Now;
+        int changed = 0;
+        foreach (var saved in _settings.FriendInvites.Where(i => !i.Revoked))
+        {
+            saved.Revoked = true;
+            saved.RevokedAt = now;
+            changed++;
+        }
+        if (changed == 0) return;
+        _settings.Save();
+        InvitesChanged?.Invoke();
+    }
     /// <summary>
     /// Uses a friend's invite code: fetches their card and sends a request that carries the code's proof, which their
     /// notch accepts without asking. Waits up to <paramref name="wait"/> for that; after it, the request stays open
@@ -461,6 +460,7 @@ internal sealed partial class FriendsService
         _settings.Save();
         _me = me;
         Restart();
+        IdentityChanged?.Invoke();
         return me;
     }
 
@@ -549,7 +549,10 @@ internal sealed partial class FriendsService
         }
         finally { CryptographicOperations.ZeroMemory(pkcs8); }
         _settings.FriendsTopic = identity.Topic;
-        if (identity.Server != null && (!FriendIdentity.TryNormalizeServer(identity.Server, out _) || FriendIdentity.IsRetired(identity.Server)))
+        if (identity.Server != null
+            && ((!AllowLoopbackServers && IsLoopbackServer(identity.Server))
+                || !FriendIdentity.TryNormalizeServer(identity.Server, out _)
+                || FriendIdentity.IsRetired(identity.Server)))
         {
             _settings.FriendsServer = null;
             _settings.FriendsRelay = true;
@@ -570,6 +573,7 @@ internal sealed partial class FriendsService
         _loaded = true;
         _settings.Save();
         Restart();
+        IdentityChanged?.Invoke();
         Diag.Log("Friends: took the account's identity");
     }
 
@@ -604,6 +608,21 @@ internal sealed partial class FriendsService
 
     public Friend? Find(string publicKey) => _settings.Friends.FirstOrDefault(f => f.Key == publicKey);
 
+    /// <summary>Returns the unique friend whose trimmed name matches <paramref name="name"/>, or null if none or ambiguous.</summary>
+    internal static Friend? FindUniqueByName(IEnumerable<Friend> friends, string? name)
+    {
+        string target = (name ?? "").Trim();
+        if (target.Length == 0) return null;
+        Friend? match = null;
+        foreach (var friend in friends)
+        {
+            if (!string.Equals(friend.Name.Trim(), target, StringComparison.OrdinalIgnoreCase)) continue;
+            if (match != null) return null; // ambiguous: never route to the wrong friend
+            match = friend;
+        }
+        return match;
+    }
+
     // ───────────── the account's other devices ─────────────
 
     /// <summary>This device's id among the account's devices, made on first use.</summary>
@@ -634,8 +653,9 @@ internal sealed partial class FriendsService
     public Task InviteDeviceAsync(OwnDevice device, byte[] secret, CancellationToken ct)
     {
         var me = EnsureMe();
+        var to = OwnCard(me, device.Name);
         var note = new FriendNote(FriendNoteKind.Files, DeviceName(), Now, Secret: secret, Device: DeviceId, ForDevice: device.Id);
-        return FriendInbox.PostAsync(OwnCard(me, device.Name), FriendNotes.Seal(me, OwnCard(me, device.Name), note), ct);
+        return PostLoggedAsync("device file offer", to, FriendNotes.Seal(me, to, note), ct);
     }
 
     /// <summary>Sending to it just failed: it's gone.</summary>
@@ -670,10 +690,6 @@ internal sealed partial class FriendsService
 
     public bool IsPhoneRemoved(string deviceId) => _settings.RemovedPhoneIds?.Contains(deviceId, StringComparer.Ordinal) == true;
 
-    /// <summary>
-    /// Says in our inbox that this device runs, for the account's other devices; with <paramref name="query"/> it asks
-    /// them to say so too. Live only: the server passes it on and doesn't keep it.
-    /// </summary>
     /// <summary>Clears a notification on our phone (closed in the phone tool): a note for that phone only.</summary>
     public void DismissOnPhone(OwnDevice phone, string key)
     {
@@ -705,9 +721,13 @@ internal sealed partial class FriendsService
         });
     }
 
-    /// <summary>Asks the account's other devices to say they are there (the phone tool, opened without a phone).</summary>
+    /// <summary>Asks our account's other devices to announce themselves again.</summary>
     public void AskForDevices() => AnnounceDevice(query: true);
 
+    /// <summary>
+    /// Says in our inbox that this device runs, for the account's other PCs; with <paramref name="query"/> it asks
+    /// them to say so too. Live only: the server passes it on and doesn't keep it.
+    /// </summary>
     void AnnounceDevice(bool query)
     {
         if (_follow == null || Me is not { } me) return;
@@ -719,51 +739,30 @@ internal sealed partial class FriendsService
         });
     }
 
-    /// <summary>A note sealed by our own identity: from another device of this account, or our own coming back.</summary>
-    void HandleOwn(FriendIdentity me, FriendNote note, long age)
+    /// <summary>A note sealed by our own identity: from another PC of this account, or our own coming back.</summary>
+    void HandleOwn(FriendIdentity me, FriendNote note, long liveAge, long serverAge)
     {
         if (note.Device is not { } id || id == DeviceId) return;
         if (IsPhoneRemoved(id)) return;
         switch (note.Kind)
         {
-            case FriendNoteKind.Device when age <= FreshSeconds:
+            case FriendNoteKind.Device when liveAge <= FreshSeconds:
                 if (_devices.Saw(id, note.From, DateTime.UtcNow, isPhone: note.IsPhone == true)) OwnDevicesChanged?.Invoke();
                 if (note.Query == true) AnnounceDevice(query: false);
                 break;
-            case FriendNoteKind.Phone when age <= 60 && note.Phone is { } status:
+            case FriendNoteKind.Phone when liveAge <= 60 && note.Phone is { } status:
                 // News only while it's news: a call from minutes ago, read when Holm starts, isn't.
                 if (_devices.Saw(id, note.From, DateTime.UtcNow, isPhone: true)) OwnDevicesChanged?.Invoke();
                 PhoneStatusReceived?.Invoke(_devices.Find(id) ?? new OwnDevice(id, note.From, DateTime.UtcNow, IsPhone: true), status);
                 break;
             case FriendNoteKind.Files when note.ForDevice != DeviceId:
                 break; // for another of our devices
-            case FriendNoteKind.Files when age > Patience.TotalSeconds:
+            case FriendNoteKind.Files when liveAge > Patience.TotalSeconds:
                 Diag.Log("Friends: another device of ours wanted to send files while Holm wasn't running");
                 break;
             case FriendNoteKind.Files:
                 if (_devices.Saw(id, note.From, DateTime.UtcNow)) OwnDevicesChanged?.Invoke();
                 FilesOffered?.Invoke(OwnCard(me, _devices.Find(id)?.Name ?? note.From), note.Secret!);
-                break;
-            case FriendNoteKind.Chat when note.Code is { } peerKey && Find(peerKey) is { } chatFriend
-                                          && note.MessageId is { } msgId && note.Text is { } msgText:
-                OwnChatSynced?.Invoke(chatFriend, msgId, msgText, note.Sent, note.Gif);
-                break;
-            case FriendNoteKind.Reaction when note.Code is { } reactKey && Find(reactKey) is { } reactFriend
-                                              && note.MessageId is { } reactId:
-                OwnReactionSynced?.Invoke(reactFriend, reactId, note.Text);
-                break;
-            case FriendNoteKind.GroupInvite when note.GroupId is not null && GroupInvitePayload.Parse(note.Text) is { } syncedGroup:
-                GroupInviteReceived?.Invoke(syncedGroup, me.PublicKey);
-                break;
-            case FriendNoteKind.GroupChat when note.GroupId is { } grpId && note.MessageId is { } grpMsgId && note.Text is { } grpCipher:
-                OwnGroupChatSynced?.Invoke(grpId, grpMsgId, grpCipher, note.Sent, note.Gif != null);
-                break;
-            case FriendNoteKind.ChatEdit when note.Code is { } editPeerKey && Find(editPeerKey) is { } editFriend
-                                              && note.MessageId is { } editMsgId && note.Text is { } editText:
-                OwnChatEditSynced?.Invoke(editFriend, editMsgId, editText);
-                break;
-            case FriendNoteKind.GroupChatEdit when note.GroupId is { } eGrpId && note.MessageId is { } eMsgId && note.Text is { } eCipher:
-                OwnGroupChatEditSynced?.Invoke(eGrpId, eMsgId, eCipher);
                 break;
             case FriendNoteKind.TotpSync:
                 if (_devices.Saw(id, note.From, DateTime.UtcNow)) OwnDevicesChanged?.Invoke();
@@ -775,9 +774,12 @@ internal sealed partial class FriendsService
                 }
                 TotpSyncReceived?.Invoke(_devices.Find(id) ?? new OwnDevice(id, note.From, DateTime.UtcNow), totpList, note.Query == true);
                 break;
-            case FriendNoteKind.Clipboard when age <= 30 && note.Text is { } clipText:
+            case FriendNoteKind.Clipboard when liveAge <= 30 && note.Text is { } clipText:
                 if (_devices.Saw(id, note.From, DateTime.UtcNow)) OwnDevicesChanged?.Invoke();
                 OwnClipboardReceived?.Invoke(_devices.Find(id) ?? new OwnDevice(id, note.From, DateTime.UtcNow), clipText);
+                break;
+            default:
+                HandleOwnChatNote(me, note, serverAge);
                 break;
         }
     }
@@ -938,8 +940,14 @@ internal sealed partial class FriendsService
         }
     }
 
+    static bool HasSafeServer(Friend card)
+        => card.Server == null
+           || (FriendIdentity.TryNormalizeServer(card.Server, out _)
+               && !FriendIdentity.IsRetired(card.Server));
+
     void UpdateFriendCard(Friend existing, Friend card)
     {
+        if (!HasSafeServer(card)) return;
         int at = _settings.Friends.IndexOf(existing);
         if (at < 0) return;
         card.AddedByRequestId ??= existing.AddedByRequestId;
@@ -991,10 +999,16 @@ internal sealed partial class FriendsService
     /// <summary>Posts a note and says in diag.log where it went and whether the inbox took it.</summary>
     static async Task PostLoggedAsync(string what, Friend to, string sealedNote, CancellationToken ct)
     {
-        Diag.Log($"Friends: sending a {what} to {to.Name} ({to.Topic} on {to.Server ?? "the default server"})");
+        if (Diag.Enabled)
+            Diag.Log($"Friends: sending a {what} to {to.Name} ({to.Topic} on {to.Server ?? "the default server"})");
         try { await FriendInbox.PostAsync(to, sealedNote, ct).ConfigureAwait(false); }
-        catch (Exception ex) { Diag.Log($"Friends: the {what} to {to.Name} failed: {ErrorCodes.Describe(ex)}"); throw; }
-        Diag.Log($"Friends: {to.Name}'s inbox took the {what}");
+        catch (Exception ex)
+        {
+            Diag.Log($"Friends: the {what} to {to.Name} failed: {ErrorCodes.Describe(ex)}");
+            throw;
+        }
+        if (Diag.Enabled)
+            Diag.Log($"Friends: {to.Name}'s inbox took the {what}");
     }
 
     /// <summary>Leaves a note asking the friend's notch to watch our stream, meeting on the relay with <paramref name="secret"/>.</summary>
@@ -1004,6 +1018,15 @@ internal sealed partial class FriendsService
         var me = EnsureMe();
         var note = new FriendNote(FriendNoteKind.Stream, me.Name, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Secret: secret);
         return PostLoggedAsync("stream invitation", to, FriendNotes.Seal(me, to, note), ct);
+    }
+
+    /// <summary>Leaves a note asking the friend's notch to ring for our video call, meeting on the relay with <paramref name="secret"/>.</summary>
+    /// <exception cref="IOException">The note couldn't be delivered.</exception>
+    public Task InviteToCallAsync(Friend to, byte[] secret, CancellationToken ct)
+    {
+        var me = EnsureMe();
+        var note = new FriendNote(FriendNoteKind.VideoCall, me.Name, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Secret: secret);
+        return PostLoggedAsync("call", to, FriendNotes.Seal(me, to, note), ct);
     }
 
     /// <summary>Waves at a friend. False when it's too soon after the last wave (see <see cref="WaveLimit"/>).</summary>
@@ -1019,13 +1042,11 @@ internal sealed partial class FriendsService
     public async Task SendChatAsync(Friend to, string id, string text, long sent, CancellationToken ct, string? gif = null)
     {
         var me = EnsureMe();
+        string deviceId = DeviceId;
         var note = new FriendNote(FriendNoteKind.Chat, me.Name, sent, Text: gif ?? text, MessageId: id, Gif: gif);
         await FriendInbox.PostAsync(to, FriendNotes.Seal(me, to, note), ct).ConfigureAwait(false);
         if (to.Key != me.PublicKey)
-        {
-            var echo = new FriendNote(FriendNoteKind.Chat, DeviceName(), sent, Code: to.Key, Text: gif ?? text, MessageId: id, Gif: gif, Device: DeviceId);
-            _ = EchoOwnAsync(me, echo);
-        }
+            _ = EchoOwnAsync(me, new FriendNote(FriendNoteKind.Chat, DeviceName(), sent, Code: to.Key, Text: gif ?? text, MessageId: id, Gif: gif, Device: deviceId));
     }
 
     /// <summary>Reacts to a chat message with an emoji, or takes the reaction away (null).</summary>
@@ -1033,86 +1054,12 @@ internal sealed partial class FriendsService
     public async Task SendReactionAsync(Friend to, string messageId, string? emoji, CancellationToken ct)
     {
         var me = EnsureMe();
+        string deviceId = DeviceId;
         long sent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var note = new FriendNote(FriendNoteKind.Reaction, me.Name, sent, Text: emoji, MessageId: messageId);
         await FriendInbox.PostAsync(to, FriendNotes.Seal(me, to, note), ct).ConfigureAwait(false);
         if (to.Key != me.PublicKey)
-        {
-            var echo = new FriendNote(FriendNoteKind.Reaction, DeviceName(), sent, Code: to.Key, Text: emoji, MessageId: messageId, Device: DeviceId);
-            _ = EchoOwnAsync(me, echo);
-        }
-    }
-
-    async Task EchoOwnAsync(FriendIdentity me, FriendNote note)
-    {
-        try
-        {
-            var own = OwnCard(me, DeviceName());
-            await FriendInbox.PostAsync(own, FriendNotes.Seal(me, own, note), CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException)
-        {
-            Diag.Log("Own chat sync echo failed: " + ex.Message);
-        }
-    }
-
-    /// <summary>Distributes an E2E group invite/update (including its AES-256 group key) to all members over pairwise sealed channels.</summary>
-    public async Task SendGroupInviteAsync(ChatGroup group, CancellationToken ct)
-    {
-        var me = EnsureMe();
-        long sent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        string json = GroupInvitePayload.FromGroup(group).Serialize();
-        var note = new FriendNote(FriendNoteKind.GroupInvite, me.Name, sent, Text: json, GroupId: group.Id);
-        var targets = group.Members.Where(m => m.Key != me.PublicKey).Select(m => m.ToFriend()).Where(FriendIdentity.IsValidFriend).ToList();
-        await PostToGroupMembersAsync(me, targets, note, ct).ConfigureAwait(false);
-        var echo = new FriendNote(FriendNoteKind.GroupInvite, DeviceName(), sent, Text: json, GroupId: group.Id, Device: DeviceId);
-        _ = EchoOwnAsync(me, echo);
-    }
-
-    /// <summary>Sends an E2E-encrypted group chat message to all members of the group.</summary>
-    public async Task SendGroupChatAsync(ChatGroup group, string messageId, string ciphertext, long sent, bool isGif, CancellationToken ct)
-    {
-        var me = EnsureMe();
-        var note = new FriendNote(FriendNoteKind.GroupChat, me.Name, sent, Text: ciphertext, MessageId: messageId,
-                                  Gif: isGif ? "1" : null, GroupId: group.Id);
-        var targets = group.Members.Where(m => m.Key != me.PublicKey).Select(m => m.ToFriend()).Where(FriendIdentity.IsValidFriend).ToList();
-        await PostToGroupMembersAsync(me, targets, note, ct).ConfigureAwait(false);
-        var echo = new FriendNote(FriendNoteKind.GroupChat, DeviceName(), sent, Text: ciphertext, MessageId: messageId,
-                                  Gif: isGif ? "1" : null, GroupId: group.Id, Device: DeviceId);
-        _ = EchoOwnAsync(me, echo);
-    }
-
-    /// <summary>Sends a reaction to a group chat message to all members.</summary>
-    public async Task SendGroupReactionAsync(ChatGroup group, string messageId, string? emoji, CancellationToken ct)
-    {
-        var me = EnsureMe();
-        long sent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var note = new FriendNote(FriendNoteKind.GroupReaction, me.Name, sent, Text: emoji, MessageId: messageId, GroupId: group.Id);
-        var targets = group.Members.Where(m => m.Key != me.PublicKey).Select(m => m.ToFriend()).Where(FriendIdentity.IsValidFriend).ToList();
-        await PostToGroupMembersAsync(me, targets, note, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Sends an edit for a previously sent 1:1 chat message.</summary>
-    public async Task SendChatEditAsync(Friend friend, string messageId, string newText, CancellationToken ct)
-    {
-        var me = EnsureMe();
-        long sent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var note = new FriendNote(FriendNoteKind.ChatEdit, me.Name, sent, Text: newText, MessageId: messageId);
-        await FriendInbox.PostAsync(friend, FriendNotes.Seal(me, friend, note), ct).ConfigureAwait(false);
-        var echo = new FriendNote(FriendNoteKind.ChatEdit, DeviceName(), sent, Code: friend.Key, Text: newText, MessageId: messageId, Device: DeviceId);
-        _ = EchoOwnAsync(me, echo);
-    }
-
-    /// <summary>Sends an edit for a previously sent group chat message.</summary>
-    public async Task SendGroupChatEditAsync(ChatGroup group, string messageId, string ciphertext, CancellationToken ct)
-    {
-        var me = EnsureMe();
-        long sent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var note = new FriendNote(FriendNoteKind.GroupChatEdit, me.Name, sent, Text: ciphertext, MessageId: messageId, GroupId: group.Id);
-        var targets = group.Members.Where(m => m.Key != me.PublicKey).Select(m => m.ToFriend()).Where(FriendIdentity.IsValidFriend).ToList();
-        await PostToGroupMembersAsync(me, targets, note, ct).ConfigureAwait(false);
-        var echo = new FriendNote(FriendNoteKind.GroupChatEdit, DeviceName(), sent, Text: ciphertext, MessageId: messageId, GroupId: group.Id, Device: DeviceId);
-        _ = EchoOwnAsync(me, echo);
+            _ = EchoOwnAsync(me, new FriendNote(FriendNoteKind.Reaction, DeviceName(), sent, Code: to.Key, Text: emoji, MessageId: messageId, Device: deviceId));
     }
 
     /// <summary>Broadcasts E2E-encrypted TOTP entries (or a sync query) to all other devices of this account.</summary>
@@ -1157,40 +1104,6 @@ internal sealed partial class FriendsService
         });
     }
 
-    /// <summary>Notifies all other members that we left the group.</summary>
-    public async Task SendGroupLeaveAsync(ChatGroup group, CancellationToken ct)
-    {
-        var me = EnsureMe();
-        long sent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var note = new FriendNote(FriendNoteKind.GroupLeave, me.Name, sent, GroupId: group.Id);
-        var targets = group.Members.Where(m => m.Key != me.PublicKey).Select(m => m.ToFriend()).Where(FriendIdentity.IsValidFriend).ToList();
-        if (targets.Count > 0)
-            try { await PostToGroupMembersAsync(me, targets, note, ct).ConfigureAwait(false); }
-            catch (IOException) { }
-    }
-
-    static async Task PostToGroupMembersAsync(FriendIdentity me, IReadOnlyList<Friend> targets, FriendNote note, CancellationToken ct)
-    {
-        if (targets.Count == 0) return;
-        Exception? lastError = null;
-        int succeeded = 0;
-        var tasks = targets.Select(async member =>
-        {
-            try
-            {
-                await FriendInbox.PostAsync(member, FriendNotes.Seal(me, member, note), ct).ConfigureAwait(false);
-                Interlocked.Increment(ref succeeded);
-            }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException)
-            {
-                lastError = ex;
-                Diag.Log($"Group note to {member.Name} failed: {ex.Message}");
-            }
-        });
-        await Task.WhenAll(tasks).ConfigureAwait(false);
-        if (succeeded == 0 && lastError != null) throw lastError;
-    }
-
     /// <summary>Asks one friend whether their Holm runs (if not asked a minute ago); <see cref="FriendOnline"/> follows if so.</summary>
     public void AskIfHere(Friend friend)
     {
@@ -1230,15 +1143,15 @@ internal sealed partial class FriendsService
             _ = Task.Run(() => FriendInbox.FollowRelayAsync(me.Topic, _settings.FriendsRelaySince ?? Now, received,
                 time => _ = _ui(() => { if (_follow == cts) { _settings.FriendsRelaySince = time; _settings.Save(); } }),
                 () => _ = _ui(() => { if (_follow == cts) { MoveToRelay(); AnnounceDevice(query: true); } }),
-                Diag.Log, cts.Token));
+                Diag.Log, cts.Token, me.RelayReadToken));
         SyncProfiles();
         if (_settings.FriendsServer != null) AnnounceDevice(query: true);
-        // Keep own account devices continuously fresh so they never silently vanish after idle periods.
+        // Keep own account devices fresh while connected so idle PCs don't silently disappear from Beam.
         _ = Task.Run(async () =>
         {
             while (!cts.Token.IsCancellationRequested)
             {
-                try { await Task.Delay(TimeSpan.FromMinutes(4), cts.Token); }
+                try { await Task.Delay(TimeSpan.FromMinutes(4), cts.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
                 _ = _ui(() => { if (_follow == cts) AnnounceDevice(query: false); });
             }
@@ -1289,7 +1202,7 @@ internal sealed partial class FriendsService
         if (_follow == null || Me is not { } me) return; // their answers come to our inbox, which we only follow while Beam is on
         foreach (var friend in _settings.Friends.Take(max))
             if (_presence.ShouldAsk(friend.Key, DateTime.UtcNow)) Tell(me, friend, FriendNoteKind.Ping);
-        // The account's other devices too (the phone app, other PCs), at most once a minute.
+        // The account's other devices too (other PCs), at most once a minute.
         if (_presence.ShouldAsk(me.PublicKey, DateTime.UtcNow)) AnnounceDevice(query: true);
     }
 
@@ -1319,12 +1232,14 @@ internal sealed partial class FriendsService
         Handle(id, arrived, text);
     }
 
-    internal void Handle(string id, long arrived, string text)
+    internal void Handle(string id, long ageOrArrived, string text)
     {
         if (_me is not { } me) return;
         long now = Now;
+        long arrived = ageOrArrived >= 1_000_000_000 ? ageOrArrived : now - Math.Max(0, ageOrArrived);
+        long serverAge = Math.Max(0, now - arrived);
         bool pruned = MaintainSeen(now);
-        // Catching up after a reconnect can repeat the last transport id.
+        // Catching up after a reconnect can repeat the last note by server id.
         if (IsSeenId(id) && _seenIds.Contains(id))
         {
             if (pruned) _settings.Save();
@@ -1338,8 +1253,8 @@ internal sealed partial class FriendsService
             Diag.Log("Friends: a note that isn't for us");
             return;
         }
-        // A mirrored note has another transport id. Its authenticated id, or the sealed-text hash for old senders,
-        // catches that replay. Entries live for the full authenticated time range plus future-skew slack.
+
+        // Replay protection across servers and restarts using authenticated note nonce or canonical ciphertext digest (HOLM-SEC-006).
         bool freshNote = RememberSeen(FriendNotes.ReplayId(text, note), now);
         if (!FriendNotes.IsSentTimePlausible(note.Sent, now))
         {
@@ -1348,22 +1263,25 @@ internal sealed partial class FriendsService
             return;
         }
         if (changed || freshNote || pruned) _settings.Save();
-        if (!freshNote) return;
-        // Freshness comes from the authenticated sender clock, never from a possibly malicious inbox timestamp.
-        // A future-dated note inside the allowed skew is fresh now rather than producing a negative age.
-        long age = Math.Max(0, now - note.Sent);
-        // Live notes (a file offer, a stream, presence) are also fresh when they reached the server just now: a friend
-        // whose clock is off by a minute still gets through. Replays stay caught by the seen ids above, and an old offer
-        // only leads to a relay nobody waits on. Requests and invites keep the authenticated sender time alone.
-        long liveAge = arrived > 0 ? Math.Min(age, Math.Max(0, now - arrived)) : age;
+        if (!freshNote)
+        {
+            Diag.Log("Friends: ignored replayed note");
+            return;
+        }
+
+        long senderAge = Math.Max(0, now - note.Sent);
+        // Live notes (file offers, streams, presence, own devices) are fresh when either the sender's clock or the
+        // server's arrival age is fresh, so a friend whose PC clock is behind still gets through while replays stay
+        // blocked above. Requests and invites keep strict arrival checks.
+        long liveAge = Math.Min(senderAge, serverAge);
         var friend = sender == me.PublicKey ? null : Find(sender);
-        // Every note, so a failed transfer can be followed in diag.log: what came, from whom, how old by both clocks.
-        if (note.Kind is not (FriendNoteKind.Ping or FriendNoteKind.Here) || Diag.Enabled)
+        if (Diag.Enabled)
             Diag.Log($"Friends: {note.Kind} from {(sender == me.PublicKey ? "own device " + note.Device : friend?.Name ?? "someone not a friend")}, " +
-                     $"sent {age}s ago, at the server {(arrived > 0 ? Math.Max(0, now - arrived) + "s ago" : "?")}");
+                     $"sent {senderAge}s ago, at the server {serverAge}s ago");
+
         if (sender == me.PublicKey)
         {
-            HandleOwn(me, note, liveAge);
+            HandleOwn(me, note, liveAge, serverAge);
             return;
         }
         switch (note.Kind)
@@ -1377,19 +1295,16 @@ internal sealed partial class FriendsService
             case FriendNoteKind.Files:
                 FilesOffered?.Invoke(friend, note.Secret!);
                 break;
-            case FriendNoteKind.AddedYou when FriendIdentity.ParseFriendCode(note.Code) is { } card:
+            case FriendNoteKind.AddedYou when FriendIdentity.ParseFriendCode(note.Code) is { } card && HasSafeServer(card):
                 if (friend != null)
                 {
                     // Already friends: keep their name and inbox current.
-                    int at = _settings.Friends.IndexOf(friend);
-                    card.KeepProfileOf(friend);
-                    _settings.Friends[at] = card;
-                    _settings.Save();
+                    UpdateFriendCard(friend, card);
                 }
                 else AddedUs?.Invoke(card);
                 break;
-            case FriendNoteKind.FriendRequest when FriendIdentity.ParseFriendCode(note.Code) is { } card && note.RequestId is { } requestId:
-                if (age > PendingFor) break;
+            case FriendNoteKind.FriendRequest when FriendIdentity.ParseFriendCode(note.Code) is { } card && HasSafeServer(card) && note.RequestId is { } requestId:
+                if (senderAge > PendingFor || serverAge > PendingFor) break;
                 if (friend != null)
                 {
                     // Repair an older one-sided relationship automatically when the other person requests us.
@@ -1406,7 +1321,7 @@ internal sealed partial class FriendsService
                         Diag.Log("Friends: throttled requests carrying an unknown, expired or revoked invite proof");
                         break;
                     }
-                    _settings.IncomingFriendRequests.Add(new PendingFriendRequest { Card = card, RequestId = requestId, Sent = note.Sent});
+                    _settings.IncomingFriendRequests.Add(new PendingFriendRequest { Card = card, RequestId = requestId, Sent = arrived });
                     _settings.Save();
                     InvitesChanged?.Invoke();
                     if (invite != null) _ = AcceptInviteAsync(card, requestId, invite);
@@ -1473,13 +1388,21 @@ internal sealed partial class FriendsService
                 SawOnline(friend);
                 StreamOffered?.Invoke(friend, note.Secret!);
                 break;
+            case FriendNoteKind.VideoCall when friend == null || liveAge > CallFreshSeconds:
+                break; // strangers can't call us; an old call came while Holm wasn't running, and the caller gave up
+            case FriendNoteKind.VideoCall:
+                SawOnline(friend);
+                CallOffered?.Invoke(friend, note.Secret!);
+                break;
             case FriendNoteKind.Chat when friend == null:
                 Diag.Log("Friends: a chat message from someone who isn't a friend");
                 break;
             case FriendNoteKind.Chat:
                 if (liveAge <= FreshSeconds) SawOnline(friend);
-                if (note.Gif != null) GifReceived?.Invoke(friend, note.MessageId!, note.Gif, note.Sent);
-                else ChatReceived?.Invoke(friend, note.MessageId!, note.Text!, note.Sent);
+                // The sender's clock may run ahead: a message can't be newer than its arrival, or replies sort above it.
+                long sent = Math.Min(note.Sent, now - serverAge);
+                if (note.Gif != null) GifReceived?.Invoke(friend, note.MessageId!, note.Gif, sent);
+                else ChatReceived?.Invoke(friend, note.MessageId!, note.Text!, sent);
                 break;
             case FriendNoteKind.Reaction when friend == null:
                 break; // only friends react
@@ -1495,32 +1418,8 @@ internal sealed partial class FriendsService
                 ProfileReceived?.Invoke(friend);
                 SyncProfiles(); // they may not have ours yet, e.g. added before profiles existed
                 break;
-            case FriendNoteKind.GroupInvite when friend == null:
-                Diag.Log("Friends: a group invite from someone who isn't a friend");
-                break;
-            case FriendNoteKind.GroupInvite when GroupInvitePayload.Parse(note.Text) is { } invitedGroup:
-                if (liveAge <= FreshSeconds) SawOnline(friend);
-                GroupInviteReceived?.Invoke(invitedGroup, sender);
-                break;
-            case FriendNoteKind.GroupChat when note.GroupId is { } grpId && note.MessageId is { } grpMsgId && note.Text is { } grpCipher:
-                if (friend != null && liveAge <= FreshSeconds) SawOnline(friend);
-                GroupChatReceived?.Invoke(grpId, sender, friend?.Name ?? note.From, grpMsgId, grpCipher, note.Sent, note.Gif != null);
-                break;
-            case FriendNoteKind.GroupReaction when note.GroupId is { } rGrpId && note.MessageId is { } rMsgId:
-                if (friend != null && liveAge <= FreshSeconds) SawOnline(friend);
-                GroupReactionReceived?.Invoke(rGrpId, sender, rMsgId, note.Text);
-                break;
-            case FriendNoteKind.GroupLeave when note.GroupId is { } lGrpId:
-                if (friend != null && liveAge <= FreshSeconds) SawOnline(friend);
-                GroupLeaveReceived?.Invoke(lGrpId, sender, friend?.Name ?? note.From);
-                break;
-            case FriendNoteKind.ChatEdit when friend != null && note.MessageId is { } editId && note.Text is { } editedBody:
-                if (liveAge <= FreshSeconds) SawOnline(friend);
-                ChatEditReceived?.Invoke(friend, editId, editedBody);
-                break;
-            case FriendNoteKind.GroupChatEdit when note.GroupId is { } egId && note.MessageId is { } egMsgId && note.Text is { } egCipher:
-                if (friend != null && liveAge <= FreshSeconds) SawOnline(friend);
-                GroupChatEditReceived?.Invoke(egId, sender, egMsgId, egCipher);
+            default:
+                HandleChatNote(me, sender, friend, note, liveAge, serverAge);
                 break;
         }
     }
@@ -1581,7 +1480,7 @@ internal sealed partial class FriendsService
     }
 }
 
-/// <summary>An extra brake on guessing the 50-bit invite derivation. Correct proofs bypass this limiter.</summary>
+/// <summary>An extra brake on spamming invalid invite proofs. Valid proofs bypass this limiter.</summary>
 internal sealed class FriendProofAttempts
 {
     internal const int PerSender = 5, PerGlobal = 60;

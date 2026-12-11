@@ -36,6 +36,8 @@ internal sealed class SocialContext
     public Action<Friend> Wave { get; init; } = _ => { };
     /// <summary>Invites a friend to watch our screen (null: streaming isn't offered).</summary>
     public Action<Friend>? Stream { get; init; }
+    /// <summary>Starts a video call with a friend (null: calls aren't offered on this system).</summary>
+    public Action<Friend>? Call { get; init; }
     /// <summary>Sends a GIF (its link).</summary>
     public Action<Friend, string> SendGif { get; init; } = (_, _) => { };
     /// <summary>Sends selected files to a friend using Beam.</summary>
@@ -52,36 +54,36 @@ internal sealed class SocialContext
     public Func<IReadOnlyList<string>> RecentGifs { get; init; } = () => Array.Empty<string>();
     /// <summary>The key GIF search uses; null when there is none.</summary>
     public Func<string?> GifKey { get; init; } = () => null;
-    /// <summary>Saves a KLIPY API key typed into the picker.</summary>
+    /// <summary>Saves a GIPHY key typed into the picker.</summary>
     public Action<string?> SetGifKey { get; init; } = _ => { };
     /// <summary>Our own public key, for E2E safety number verification.</summary>
     public Func<string?> MyKey { get; init; } = () => null;
-    /// <summary>All E2E-encrypted group chats.</summary>
+    /// <summary>All end-to-end encrypted group chats.</summary>
     public Func<IReadOnlyList<ChatGroup>> Groups { get; init; } = () => Array.Empty<ChatGroup>();
-    /// <summary>Creates a new E2E-encrypted group chat and invites its members.</summary>
+    /// <summary>Creates a new E2E group chat and sends its member list to the chosen friends.</summary>
     public Func<string, IReadOnlyList<Friend>, Task<ChatGroup?>> CreateGroup { get; init; } = (_, _) => Task.FromResult<ChatGroup?>(null);
-    /// <summary>Sends a text message to a group chat (E2E encrypted).</summary>
+    /// <summary>Sends a text message to a group chat.</summary>
     public Action<ChatGroup, string> SendGroup { get; init; } = (_, _) => { };
-    /// <summary>Sends a GIF to a group chat (E2E encrypted).</summary>
+    /// <summary>Sends a GIF to a group chat.</summary>
     public Action<ChatGroup, string> SendGroupGif { get; init; } = (_, _) => { };
     /// <summary>Retries a failed group message.</summary>
     public Action<ChatGroup, FriendMessage> RetryGroup { get; init; } = (_, _) => { };
-    /// <summary>Reacts to a group chat message.</summary>
+    /// <summary>Reacts to a group chat message (null takes our reaction away).</summary>
     public Action<ChatGroup, FriendMessage, string?> ReactGroup { get; init; } = (_, _, _) => { };
     /// <summary>Edits one of our previously sent group text messages.</summary>
     public Action<ChatGroup, FriendMessage, string> EditGroup { get; init; } = (_, _, _) => { };
-    /// <summary>Adds a friend to an existing group chat and distributes the group key.</summary>
+    /// <summary>Adds a friend to an existing group chat and sends the updated member list.</summary>
     public Func<ChatGroup, Friend, Task> AddGroupMember { get; init; } = (_, _) => Task.CompletedTask;
-    /// <summary>Leaves and removes a group chat locally.</summary>
+    /// <summary>Leaves a group chat, notifies the other members, and deletes its local history.</summary>
     public Func<ChatGroup, Task> LeaveGroup { get; init; } = _ => Task.CompletedTask;
     /// <summary>Whether GIFs move (off with Animations).</summary>
     public Func<bool> Animate { get; init; } = () => true;
     /// <summary>How many achievements a friend has, if their notch said.</summary>
     public Func<Friend, int?> TrophiesOf { get; init; } = _ => null;
     /// <summary>Our invite code (a new one with true), or why there's none.</summary>
-    public Func<bool, Task<(OwnInvite? Invite, string? Error)>> Invite { get; init; } = _ => Task.FromResult<(OwnInvite?, string?)>((null, "Not available here"));
+    public Func<bool, Task<(OwnInvite? Invite, string? Error)>> Invite { get; init; } = _ => Task.FromResult<(OwnInvite?, string?)>((null, L10n.T("Not available here")));
     /// <summary>Adds the friend behind a code someone typed or pasted (an invite code, or an old long friend code).</summary>
-    public Func<string, Task<(bool Ok, string Message)>> AddByCode { get; init; } = _ => Task.FromResult((false, "Not available here"));
+    public Func<string, Task<(bool Ok, string Message)>> AddByCode { get; init; } = _ => Task.FromResult((false, L10n.T("Not available here")));
     /// <summary>Friend requests waiting for our answer.</summary>
     public Func<IReadOnlyList<(Friend Card, string RequestId)>> Incoming { get; init; } = () => Array.Empty<(Friend, string)>();
     /// <summary>Our requests waiting for theirs.</summary>

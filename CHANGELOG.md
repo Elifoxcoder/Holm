@@ -1,5 +1,137 @@
 # Changelog
 
+## 2.9.1 – 2026-12-11
+
+### Added
+
+- **Upstream Holm 2.9.1 merge (Chausey):** integrated all Holm 2.6.0–2.9.1 features while keeping HolyNotch server infrastructure (`holynotch.62-83-85-236.sslip.io`), Android companion (`mobile/`), KLIPY GIFs, Extranet, Ämtli, and `HN-XXXX-XXXX` invite codes.
+- **Video calls with friends.** The video button in a friend's chat calls them. Picture and sound travel end-to-end encrypted over the relay, a dropped call reconnects up to three times, and busy, declined and missed calls are shown to the caller. On Windows and Linux.
+- **Dev and Admin badges.** Coloured profile badges and rings tied to verified friend keys.
+- **Localization, Search, Keypad & Scientific Calculator, Winter effects, and Color Picker:** full multilingual UI (`L10n`), web search tool, phone-style and scientific calculator modes, Settings toolbar button + Color Picker page, seasonal Winter effects, and additional AI usage providers.
+
+### Changed
+
+- **HolyNotch is now licensed under Apache 2.0.**
+- **Removed experimental Holm Bridge:** retired `HolmBridgeService` and the Settings › Experimental Bridge tab.
+
+### Fixed
+
+- **German texts read naturally** ([#32](https://github.com/ademerci/Holm/issues/32)). About 150 strings now use natural phrasing and consistent terminology.
+- **Synced lyrics no longer go missing on a busy PC.**
+
+## 2.9.0 – 2026-12-05
+
+### Added
+
+- **Group chats.** End-to-end encrypted group chats for up to 16 friends, with GIFs, reactions, safety numbers, adding friends and leaving. They run over the same encrypted friend inboxes, no extra server.
+- **Edit sent messages.** Correct a text message in a chat or group: an editing bar appears above the message box (Esc cancels) and the bubble shows *Edited*.
+- **Your chats on all your PCs.** Messages, GIFs, reactions and edits you send also appear on your other PCs signed in to the same Holm account.
+- **2FA codes in the notch.** A new authenticator tool shows the current and next code, scans a QR code from the screen, imports Google Authenticator, Aegis and 2FAS backups and spots setup keys you copy. Secrets are stored encrypted on this PC only.
+- **Synced lyrics.** Optional time-synced lyrics from lrclib.net in the open music player, with click to jump. Off by default, *Settings › General*.
+- **Hide the notch and pick your own shortcut.** Hide the notch completely and fade it in with a keyboard shortcut of your choice on Windows and Linux, instead of the fixed Ctrl+H. If the shortcut is taken, the notch stays visible.
+- **City suggestions in the weather search**, picked with the arrow keys, Enter or a click.
+- **Mute Teams and Spotify pop-outs** when every notification shows in the notch (Spotify is muted by default), and an option to hide messenger badges in the closed notch.
+- **Choose the open notch width** from 460 to 820 px under *Customize › Expanded width*.
+- **Optional password for Settings** on shared PCs (PBKDF2-SHA256, off by default, never synced).
+- **Error codes for Beam and streams.** A failed transfer or stream shows a short code (HM-R01 to HM-X00) for 10 seconds; an empty `diag.on` file in the data folder keeps diagnostic logging on.
+
+### Changed
+
+- **Screen streams run at up to 24 FPS** and reconnect by themselves up to 5 times after a dropped connection.
+- **The Settings window can be resized and maximized,** and remembers where you were: Back button, Alt+Left or the mouse back button.
+- **Starting Holm a second time wakes the running Holm** and opens Settings, on Windows and Linux.
+
+### Fixed
+
+- **Album covers show up reliably.** When a player such as Spotify sends the title before the artwork, Holm now asks again; on Windows it rewinds the cover stream, retries once and gives up on a stalled stream after 10 seconds instead of blocking.
+- **The stream viewer's Full screen and Stop watching buttons are visible again,** and a stream invitation shows its progress with a Cancel button.
+- **Beam finds devices faster** after a restart or network change, removes stale duplicates at once, and falls back to the encrypted friend relay when Wi-Fi blocks direct connections between devices.
+- **Your own PCs stay in the Beam bar** instead of disappearing after 10 idle minutes, and transfers between them are accepted automatically.
+- **File offers wait 45 seconds** and no longer fail when a friend's PC clock is off.
+- **The open notch no longer closes** when you dismiss a notification, clipboard item or reminder under the pointer.
+- **Send Later survives a restart on Linux,** and Windows screen capture no longer leaks its display handle.
+
+### Security
+
+- **Fixes from the 2026-11-25 security audit:** a silent LAN connection can no longer block nearby transfers; names lose hidden text-direction marks; beamed text always saves as .txt and more launcher file types are never opened; server answers are size-limited; replay protection keeps 20,000 time-stamped notes; phone uploads are pinned to the approved file and a hard 10-minute session.
+- **Chats are encrypted on disk** (AES-256-GCM, existing history is migrated) and each chat shows a 60-digit safety number to compare with your friend.
+- **Linux keys and private files** are checked on the open file and written atomically; profile pictures and app logos are decoded with size limits; the Handy installer is checked for its signature and removed after use.
+- **The relay** gets rate limits, a cap on new inboxes and locked-down admin pages; CI checks its inputs and pins package hashes, and Windows security tests now run in CI.
+
+## 2.8.2 – 2026-12-03
+
+### Added
+
+- **Winter in the notch and Settings.** Snow falls while the notch is open, including during media playback, and in Settings. A strand of amber bulbs spans the top of the open notch, with a thin layer of snow at the bottom.
+- **Festive design and individual Winter switches.** Festive adds midnight-blue surfaces and frosted accents. Winter effects start enabled and work with any design during the season. Use *Settings › Winter* to choose which effects to show.
+- **Seasonal touches for Verity, the clock, and more.** Verity wears a Santa hat and can leave tracks or toss a snowball. Look for a winter village, a Christmas Eve sleigh, a New Year countdown and sparkle, frosted media controls, a Beam ribbon, and candles for timers and Focumon.
+- **More providers in AI Usage.** See local usage for Gemini CLI, Antigravity, GitHub Copilot CLI, and Pi alongside Claude and Codex. Antigravity shows quota and reset times when available.
+
+### Changed
+
+- **AI Usage uses the same layout across providers.** Provider cards show quota meters and reset times when reported, with local token totals for tools that supply those counts.
+
+### Fixed
+
+- **The screen color picker is back in the notch toolbar.** Move or hide it from *Settings › Start page*. The reorder controls now stay clear of the tool icons.
+- **German translations read more naturally,** with toolbar buttons sized to keep translated labels within the notch.
+
+## 2.8.1 – 2026-12-03
+
+### Fixed
+
+- **The laptop battery follows every percent.** On Windows the battery chip only changed when you plugged in or unplugged, so it could lag several percent behind and the low-battery notice at 20, 10 and 5 % could be missed. Holm now hears about each percent, reads the battery fresh when the notch opens and checks it once a minute in case a change was missed (also on Linux without UPower).
+
+## 2.8.0 – 2026-12-02
+
+### Added
+
+- **A gear in the tool bar opens Settings.** It is on by default; hide or move it like the other tools under *Settings › Start page*.
+
+### Changed
+
+- **The color picker moved to the Holm window.** It left the notch's tool bar and sits beside Wi-Fi under *Tools*: *Pick a color* hides the window, lets you pick, copies the hex code and shows it with its colour.
+
+### Fixed
+
+- **Holm no longer quits when a received file can't be opened.** *Open* or *Show* on a file that was moved or removed by antivirus software ended Holm; now nothing happens.
+- **Chat messages aren't lost or misplaced by a wrong clock.** A message from a friend whose clock runs slow could vanish on arrival once a chat held 300 messages, and one from a fast clock sorted your reply above it. Messages sent in the same second keep their order.
+- **Unreadable settings are kept.** If `settings.json` or the achievements can't be read, Holm keeps the file as `settings.json.corrupt` before it starts with defaults, instead of overwriting your friends, notes and reminders.
+- **Signing out during a sync can't damage the account.** The sync stops writing as soon as you sign out, and an unexpected error no longer leaves *Syncing…* on for good.
+- **The notch starts its services once.** After leaving a fullscreen app Holm no longer started them all over again.
+- **Sending a folder to your phone without Wi-Fi no longer leaves *Packing…* stuck** over the notch.
+- **Folders with very old files can be sent.** One file dated before 1980 made the whole folder fail with *Couldn't pack the folder*.
+- **Closing the Holm window stops its pages.** *Active now*, chats and the network page kept running in the background, once more for every time the window was opened.
+- **Pasting text with an extremely long combined character no longer freezes Holm** in a chat.
+- **Smaller fixes:** the phone link closes its port after 30 minutes, *Receive with copied code* waits while another transfer runs, a Bluetooth device listed twice (Linux) and an audio device that refuses access no longer end Holm.
+
+## 2.7.1 – 2026-12-02
+
+### Fixed
+
+- **Every tool bar icon takes its click again.** The small clock above the player and the weather reached over the outer icons of the tool bar, so a click on Notes or Beam could land on them. The icons now sit between the clock and the weather, still in the middle, and get a little smaller when there isn't room.
+
+## 2.7.0 – 2026-12-02
+
+### Added
+
+- **Search the web from the notch.** A new search tool with a magnifier sits in the tool bar: type what you want to look up, press Enter, and the results open in your browser. Pick Google, DuckDuckGo, Bing, Ecosia or Brave under the field. Nothing is sent before you press Enter. Hide or move it under *Settings › Start page*.
+
+### Changed
+
+- **Drag tools into place.** Under *Settings › Start page* you can now drag the tool icons along the bar to reorder them, as with the sections; the arrows still work.
+
+## 2.6.0 – 2026-12-02
+
+### Added
+
+- **A phone-style calculator.** *Settings › Start page › Calculator keypad* turns the calculator into a keypad like on a phone: a big number over round keys, × before +, and pressing = again repeats the last step. Off, you type the sum as before.
+- **Scientific calculator.** *Settings › Start page › Scientific calculator* adds √, x², xʸ, 1/x, π, brackets, sin, cos, tan (in radians), ln, log and n! to the calculator, with the keypad or without.
+
+### Changed
+
+- **Language has its own page.** The language picker moved from *Settings › Design* to its own *Language* entry with a globe, right under *Profile*, and lists every language with a tick on the chosen one.
+
 ## 2.5.19 / Android 1.4.20 – 2026-12-04
 
 ### Added & Fixed
@@ -273,19 +405,6 @@
 ### Changed
 
 - **Holm is now HolyNotch.** A fork of Holm by ademerci (MIT License), on both the PC and the phone (HolyNotch for Android 1.3.0). Your settings, account and friends stay; friend codes, invites and Beam still work with Holm. Updates come from the fork's GitHub releases.
-
-### Added
-
-- **A phone tab in the open notch.** Next to the clipboard and sound tools: your phone's battery, Wi-Fi or mobile data, VPN, Bluetooth and Do Not Disturb, the song it plays and what came in on it lately. Send it files or the copied text, close a notification here and it goes on the phone too, and play, pause or skip its music.
-- **Your phone links by itself.** Signed in to the same Holm account, the PC and the phone find each other without a friend code. The phone tab says what's missing when they don't: not signed in, or a friend code of the PC's own to choose against the account's.
-- **Holm for Android 1.2.2 to 1.2.11.** Holm in Android's share menu. Compact notifications as tall as the closed notch. Long text rests, then slides to show all of it. The volume with a finger, held volume keys, and sliders for media, ringtone, notifications, alarm and calls in the open notch. Your earbuds as a live activity in 3D (Pixel Buds Pro 2 in their four colours, AirPods 4, Nothing): small beside other activities, and opened, they come out of their case, with each bud's and the case's battery from Google's card. A settings button in the overview, an app muted for 5 minutes from an open notification, and the open notch closes with a swipe sideways. The notch steps aside while the control centre is pulled down.
-
-### Fixed
-
-- **Your phone once.** A phone on the same Wi-Fi and in your account shows once in the share view, not twice (or four times with an emulator).
-- **Closing a message on the phone tab** keeps the notch open; the page no longer shrinks from under the pointer.
-- **Holm for Android:** a send from the PC no longer stays on "Connecting…" on the phone; the same note from both servers counts once; Spotify covers load (also after skipping with headphones); the song bar takes taps and drags; music swiped away comes back with the next song; a screen recording is no longer taken for a stopwatch that keeps counting.
-- **Tests stay out of your settings.** The tests use a folder of their own, and an inbox on this computer (only tests have one) that got into the settings is set back to Holm's relay.
 
 ## 2.3.1 – 2026-11-25
 

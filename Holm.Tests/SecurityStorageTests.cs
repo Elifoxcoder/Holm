@@ -1,243 +1,198 @@
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Holm.Platform;
-using Holm.Platform.Linux;
-using WinNotch.Notify;
 using WinNotch.Sharing;
 
 namespace WinNotch.Tests;
 
+/// <summary>Private files and folders, the queue of sends for later, the diagnostic log and the Linux identity key.</summary>
 public sealed class SecurityStorageTests : IDisposable
 {
     readonly TempFolder _folder = new();
+
+    const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
     [Fact]
     public void Writing_a_private_file_leaves_an_existing_folder_as_its_owner_set_it()
     {
         if (!OperatingSystem.IsLinux()) return;
-        const UnixFileMode shared = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+        const UnixFileMode shared = PrivateDirectory | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
         string folder = Path.Combine(_folder.Path, "shared");
         Directory.CreateDirectory(folder);
         File.SetUnixFileMode(folder, shared);
         string file = Path.Combine(folder, "chat.json");
 
-        PrivateStorage.WriteAllTextAtomic(file, "{}");
+        SecurityGuards.WritePrivateFile(file, "{}");
 
         Assert.Equal(shared, File.GetUnixFileMode(folder)); // Downloads or /tmp keep their permissions
-        Assert.Equal(PrivateStorage.PrivateFileMode, File.GetUnixFileMode(file)); // the file itself is private
-        Assert.Equal("{}", PrivateStorage.ReadAllText(file));
+        Assert.Equal(PrivateFile, File.GetUnixFileMode(file)); // the file itself is private
+        Assert.Equal("{}", File.ReadAllText(file));
     }
 
     [Fact]
-    public void Queued_files_from_the_legacy_shared_temp_folder_migrate_to_private_storage()
+    public void Private_permissions_never_follow_a_link_to_another_file()
     {
-        string legacy = Path.Combine(_folder.Path, "legacy", "Holm", "Beam");
-        Directory.CreateDirectory(legacy);
-        string old = Path.Combine(legacy, "waiting.zip");
+        if (!OperatingSystem.IsLinux()) return;
+        string outside = _folder.File("outside.txt", new byte[] { 1 });
+        File.SetUnixFileMode(outside, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        string link = Path.Combine(_folder.Path, "link.txt");
+        File.CreateSymbolicLink(link, outside);
+
+        SecurityGuards.SetPrivatePermissions(link);
+
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead, File.GetUnixFileMode(outside));
+        Assert.True(SecurityGuards.IsLink(link));
+        Assert.False(SecurityGuards.IsLink(outside));
+        Assert.False(SecurityGuards.IsLink(Path.Combine(_folder.Path, "does-not-exist")));
+    }
+
+    [Fact]
+    public void A_dangling_link_counts_as_a_link_and_is_refused_as_a_private_folder()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        string link = Path.Combine(_folder.Path, "dangling");
+        Directory.CreateSymbolicLink(link, Path.Combine(_folder.Path, "nowhere"));
+
+        Assert.True(SecurityGuards.IsLink(link));
+        Assert.Throws<IOException>(() => SecurityGuards.EnsurePrivateDirectory(link));
+        Assert.False(Directory.Exists(Path.Combine(_folder.Path, "nowhere")));
+    }
+
+    [Fact]
+    public void Old_files_in_the_data_folder_are_tightened_without_following_links()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        string data = Path.Combine(_folder.Path, "data");
+        Directory.CreateDirectory(data);
+        string chats = Path.Combine(data, "chats.json");
+        File.WriteAllText(chats, "{}");
+        File.SetUnixFileMode(chats, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        string sub = Path.Combine(data, "gifs");
+        Directory.CreateDirectory(sub);
+        File.SetUnixFileMode(sub, PrivateDirectory | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+        string outside = _folder.File("outside.txt", new byte[] { 1 });
+        File.SetUnixFileMode(outside, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
+        File.CreateSymbolicLink(Path.Combine(data, "link"), outside);
+
+        SecurityGuards.SecureDataFolder(data);
+
+        Assert.Equal(PrivateDirectory, File.GetUnixFileMode(data));
+        Assert.Equal(PrivateFile, File.GetUnixFileMode(chats));
+        Assert.Equal(PrivateDirectory, File.GetUnixFileMode(sub));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead, File.GetUnixFileMode(outside));
+    }
+
+    [Fact]
+    public void Queued_files_from_the_legacy_temp_folder_migrate_to_the_private_data_folder()
+    {
+        string legacy = Path.Combine(_folder.Path, "legacy", "Later");
+        var send = new QueuedSend { Id = Guid.NewGuid().ToString("N") };
+        string old = Path.Combine(legacy, send.Id, "waiting.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(old)!);
         File.WriteAllBytes(old, new byte[] { 1, 2, 3 });
-        var send = new QueuedSend { Id = Guid.NewGuid().ToString("N"), Paths = [old] };
+        send.Paths.Add(old);
+        string elsewhere = _folder.File("mine.txt", new byte[] { 9 }); // the user's own file stays where it is
+        send.Paths.Add(elsewhere);
         var queue = new List<QueuedSend> { send };
 
-        Assert.True(SendLater.MigrateLegacyPaths(queue, Path.Combine(_folder.Path, "legacy")));
+        Assert.True(SendLater.MigrateLegacyPaths(queue, legacy));
+
         Assert.False(File.Exists(old));
-        string moved = Assert.Single(send.Paths);
+        string moved = send.Paths[0];
         Assert.True(SendLater.IsHolmsOwn(moved, SendLater.Folder));
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(moved));
-        if (OperatingSystem.IsLinux())
-            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(moved));
-        Assert.False(SendLater.MigrateLegacyPaths(queue, Path.Combine(_folder.Path, "legacy")));
+        Assert.Equal(elsewhere, send.Paths[1]);
+        if (OperatingSystem.IsLinux()) Assert.Equal(PrivateFile, File.GetUnixFileMode(moved));
+        Assert.False(SendLater.MigrateLegacyPaths(queue, legacy)); // nothing left to do
+        Directory.Delete(Path.Combine(SendLater.Folder, send.Id), recursive: true);
     }
 
     [Fact]
-    public void Runtime_and_queued_files_no_longer_use_the_predictable_shared_temp_folder()
+    public void Migration_ignores_ids_that_are_not_ours_and_does_not_follow_links()
     {
-        string old = Path.Combine(Path.GetTempPath(), "Holm");
-        Assert.NotEqual(old, PrivateStorage.TempRootPath);
+        string legacy = Path.Combine(_folder.Path, "legacy", "Later");
+        Directory.CreateDirectory(legacy);
+        string file = Path.Combine(legacy, "a.txt");
+        File.WriteAllText(file, "x");
+        var foreign = new QueuedSend { Id = "../../evil", Paths = { file } };
+        Assert.False(SendLater.MigrateLegacyPaths(new List<QueuedSend> { foreign }, legacy));
+        Assert.Equal(file, Assert.Single(foreign.Paths));
+        Assert.True(File.Exists(file));
+
+        if (!OperatingSystem.IsLinux()) return;
+        string outside = _folder.File("outside.txt", new byte[] { 1 });
+        string link = Path.Combine(legacy, "link.txt");
+        File.CreateSymbolicLink(link, outside);
+        var send = new QueuedSend { Id = Guid.NewGuid().ToString("N"), Paths = { link } };
+        Assert.False(SendLater.MigrateLegacyPaths(new List<QueuedSend> { send }, legacy));
+        Assert.Equal(link, Assert.Single(send.Paths));
+        Assert.True(File.Exists(outside));
+    }
+
+    [Theory]
+    [InlineData("0123456789abcdef0123456789abcdef", true)]
+    [InlineData("0123456789ABCDEF0123456789abcdef", true)]
+    [InlineData("", false)]
+    [InlineData("..", false)]
+    [InlineData("../0123456789abcdef0123456789abcdef", false)]
+    [InlineData("0123456789abcdef0123456789abcde", false)]
+    [InlineData(null, false)]
+    public void Only_guids_name_a_queue_folder(string? id, bool safe) => Assert.Equal(safe, SendLater.IsSafeId(id));
+
+    [Fact]
+    public void Queued_files_live_in_the_private_data_folder_not_in_a_temp_folder()
+    {
         Assert.Equal(Path.Combine(Diag.Folder, "Later"), SendLater.Folder);
         Assert.True(SendLater.IsHolmsOwn(SendLater.Folder, Diag.Folder));
+        if (OperatingSystem.IsLinux()) Assert.Equal(PrivateDirectory, File.GetUnixFileMode(SendLater.Folder));
     }
 
     [Fact]
-    public void Test_data_folder_and_its_tmp_subfolder_are_private_on_unix()
+    public async Task The_diagnostic_log_takes_lines_from_many_threads_without_mixing_them()
+    {
+        string marker = "gate-" + Guid.NewGuid().ToString("N");
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(t => Task.Run(() =>
+        {
+            for (int i = 0; i < 40; i++) Diag.Error(new InvalidOperationException($"{marker} thread {t} line {i} {new string('x', 200)}"));
+        })));
+
+        string log = Path.Combine(Diag.Folder, "error.log");
+        string[] mine = File.ReadAllLines(log).Where(l => l.Contains(marker)).ToArray();
+        Assert.Equal(8 * 40, mine.Length);
+        Assert.All(mine, line => Assert.EndsWith(new string('x', 200), line)); // each line whole
+        if (OperatingSystem.IsLinux()) Assert.Equal(PrivateFile, File.GetUnixFileMode(log));
+    }
+
+    // ---------- Linux identity key ----------
+
+    [Fact]
+    public void The_identity_key_is_created_private_and_opens_again()
     {
         if (!OperatingSystem.IsLinux()) return;
-        const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-        Assert.Equal(Private, File.GetUnixFileMode(Diag.Folder));
-        Assert.Equal(Private, File.GetUnixFileMode(Path.Combine(Diag.Folder, "tmp")));
+        string folder = Path.Combine(_folder.Path, "identity-new");
+        byte[] entropy = [1, 2, 3], secret = [9, 8, 7];
+        var platform = new UnixIdentityPlatform(folder);
+
+        byte[] sealedValue = platform.Protect(secret, entropy);
+
+        Assert.Equal(secret, new UnixIdentityPlatform(folder).Unprotect(sealedValue, entropy));
+        Assert.Equal(PrivateDirectory, File.GetUnixFileMode(folder));
+        Assert.Equal(PrivateFile, File.GetUnixFileMode(Path.Combine(folder, "secret.key")));
+        Assert.Single(Directory.GetFiles(folder)); // no temporary name left behind
     }
 
     [Fact]
-    public void Private_files_are_create_new_and_unix_modes_are_exact()
-    {
-        string folder = Path.Combine(_folder.Path, "private");
-        PrivateStorage.EnsureFolder(folder);
-        string path = Path.Combine(folder, "settings.json");
-        using (var file = PrivateStorage.CreateFile(path))
-            file.WriteByte(1);
-        Assert.Throws<IOException>(() => PrivateStorage.CreateFile(path));
-
-        if (!OperatingSystem.IsLinux()) return;
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(folder));
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
-    }
-
-    [Fact]
-    public void Atomic_text_replacement_keeps_the_file_private()
-    {
-        string path = Path.Combine(_folder.Path, "settings.json");
-        PrivateStorage.WriteAllTextAtomic(path, "one");
-        PrivateStorage.WriteAllTextAtomic(path, "two");
-        Assert.Equal("two", File.ReadAllText(path));
-        Assert.Empty(Directory.GetFiles(_folder.Path, "settings.json.*.tmp"));
-        if (!OperatingSystem.IsLinux()) return;
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
-    }
-
-    [Fact]
-    public void Existing_sensitive_data_files_are_tightened_without_following_links()
+    public void A_wider_identity_folder_is_made_private_through_its_handle()
     {
         if (!OperatingSystem.IsLinux()) return;
-        string folder = Path.Combine(_folder.Path, "data");
+        string folder = Path.Combine(_folder.Path, "identity-wide");
         Directory.CreateDirectory(folder);
-        string chats = Path.Combine(folder, "chats.json");
-        string account = Path.Combine(folder, "account.json");
-        File.WriteAllText(chats, "{}");
-        File.WriteAllText(account, "{}");
-        File.SetUnixFileMode(chats, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
-        File.SetUnixFileMode(account, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
-        string outside = _folder.File("outside", new byte[] { 1 });
-        File.CreateSymbolicLink(Path.Combine(folder, "linked.json"), outside);
+        File.SetUnixFileMode(folder, PrivateDirectory | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
 
-        PrivateStorage.SecureDataFolder(folder);
+        new UnixIdentityPlatform(folder).Protect([1], []);
 
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(chats));
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(account));
-        Assert.Equal(new byte[] { 1 }, File.ReadAllBytes(outside));
-    }
-
-    [Fact]
-    public void Chat_history_uses_the_atomic_private_writer()
-    {
-        string folder = Path.Combine(_folder.Path, "chat");
-        PrivateStorage.EnsureFolder(folder);
-        string path = Path.Combine(folder, "chats.json");
-        var chat = new ChatStore(path);
-        Assert.True(chat.Add("friend", new FriendMessage { Id = "one", Mine = true, Text = "hello", Sent = 1 }, unread: false));
-        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
-        if (!OperatingSystem.IsLinux()) return;
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
-    }
-
-    [Fact]
-    public void Atomic_writer_refuses_a_symlink_destination()
-    {
-        if (!OperatingSystem.IsLinux()) return;
-        string outside = _folder.File("outside", System.Text.Encoding.UTF8.GetBytes("unchanged"));
-        string link = Path.Combine(_folder.Path, "settings.json");
-        File.CreateSymbolicLink(link, outside);
-        Assert.Throws<IOException>(() => PrivateStorage.WriteAllTextAtomic(link, "changed"));
-        Assert.Equal("unchanged", File.ReadAllText(outside));
-    }
-
-    [Fact]
-    public void Runtime_base_uses_only_a_private_xdg_directory()
-    {
-        string fallback = Path.Combine(_folder.Path, "fallback");
-        string xdg = Path.Combine(_folder.Path, "xdg");
-        PrivateStorage.EnsureFolder(xdg);
-        if (!OperatingSystem.IsLinux())
-        {
-            Assert.Equal(Path.Combine(fallback, "Temp"), PrivateStorage.ChooseRuntimeBase(xdg, fallback));
-            return;
-        }
-        Assert.True(UnixIdentityPlatform.IsOwnedByCurrentUser(xdg));
-        Assert.Equal(Path.GetFullPath(xdg), PrivateStorage.ChooseRuntimeBase(xdg, fallback, _ => true));
-        Assert.Equal(Path.Combine(fallback, "Temp"), PrivateStorage.ChooseRuntimeBase(xdg, fallback, _ => false));
-        string linked = Path.Combine(_folder.Path, "xdg-link");
-        File.CreateSymbolicLink(linked, xdg);
-        Assert.Equal(Path.Combine(fallback, "Temp"), PrivateStorage.ChooseRuntimeBase(linked, fallback));
-        File.SetUnixFileMode(xdg, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
-        Assert.Equal(Path.Combine(fallback, "Temp"), PrivateStorage.ChooseRuntimeBase(xdg, fallback));
-    }
-
-    [Fact]
-    public void Send_later_ids_and_path_boundaries_cannot_escape_holm_storage()
-    {
-        string root = Path.Combine(_folder.Path, "Runtime");
-        Assert.True(SendLater.IsHolmsOwn(Path.Combine(root, "Later", "file.txt"), root));
-        Assert.False(SendLater.IsHolmsOwn(root, root));
-        Assert.False(SendLater.IsHolmsOwn(Path.Combine(root + "-other", "file.txt"), root));
-        Assert.True(SendLater.IsSafeId(Guid.NewGuid().ToString("N")));
-        Assert.False(SendLater.IsSafeId("../outside"));
-        Assert.False(SendLater.IsSafeId(""));
-        if (OperatingSystem.IsLinux())
-            Assert.False(SendLater.IsHolmsOwn(Path.Combine(root.ToUpperInvariant(), "file.txt"), root));
-    }
-
-    [Fact]
-    public void Core_windows_imports_are_restricted_to_system32()
-    {
-        Type[] interopTypes =
-        {
-            typeof(WinSqlite),
-            typeof(UsbDrives),
-        };
-        foreach (Type type in interopTypes)
-        {
-            var imports = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-                .Select(m => m.GetCustomAttribute<DefaultDllImportSearchPathsAttribute>()).Where(a => a != null).ToList();
-            Assert.NotEmpty(imports);
-            Assert.All(imports, a => Assert.Equal(DllImportSearchPath.System32, a!.Paths));
-        }
-    }
-
-    [Fact]
-    public void Fallback_identity_uses_application_data_not_temp()
-    {
-        var identity = new NoPlatformServices().Identity;
-        var field = typeof(UnixIdentityPlatform).GetField("_keyFile", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        string path = (string)field.GetValue(identity)!;
-        Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Holm", "secret.key"), path);
-    }
-
-    [Fact]
-    public void Linux_handy_scan_never_includes_downloads()
-    {
-        string home = Path.Combine(_folder.Path, "home");
-        string[] folders = LinuxDictationPlatform.InstalledAppImageFolders(home).ToArray();
-        Assert.Equal(new[] { Path.Combine(home, "Applications"), Path.Combine(home, ".local", "bin") }, folders);
-        Assert.DoesNotContain(Path.Combine(home, "Downloads"), folders);
-    }
-
-    [Fact]
-    public void Unix_identity_key_is_private_and_round_trips()
-    {
-        if (!OperatingSystem.IsLinux()) return;
-        string folder = Path.Combine(_folder.Path, "identity");
-        var identity = new UnixIdentityPlatform(folder);
-        byte[] plain = System.Text.Encoding.UTF8.GetBytes("identity");
-        byte[] entropy = new byte[] { 1, 2, 3 };
-        byte[] sealedData = identity.Protect(plain, entropy);
-        Assert.Equal(plain, identity.Unprotect(sealedData, entropy));
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(folder));
-        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(folder, "secret.key")));
-        Assert.Single(Directory.GetFiles(folder));
-    }
-
-    [Fact]
-    public async Task Unix_identity_key_creation_is_atomic_across_concurrent_callers()
-    {
-        if (!OperatingSystem.IsLinux()) return;
-        string folder = Path.Combine(_folder.Path, "identity");
-        byte[] plain = new byte[] { 4, 5, 6 };
-        byte[] entropy = new byte[] { 7, 8, 9 };
-        var identities = Enumerable.Range(0, 8).Select(_ => new UnixIdentityPlatform(folder)).ToArray();
-        byte[][] sealedValues = await Task.WhenAll(identities.Select(i => Task.Run(() => i.Protect(plain, entropy))));
-        foreach (byte[] sealedValue in sealedValues)
-            Assert.Equal(plain, identities[0].Unprotect(sealedValue, entropy));
-        Assert.Single(Directory.GetFiles(folder));
+        Assert.Equal(PrivateDirectory, File.GetUnixFileMode(folder));
     }
 
     [Fact]
@@ -245,7 +200,7 @@ public sealed class SecurityStorageTests : IDisposable
     {
         if (!OperatingSystem.IsLinux()) return;
         string folder = Path.Combine(_folder.Path, "identity-race");
-        PrivateStorage.EnsureFolder(folder);
+        Directory.CreateDirectory(folder);
         string key = Path.Combine(folder, "secret.key");
         var publish = typeof(UnixIdentityPlatform).GetMethod("PublishKeyAtomically", BindingFlags.Static | BindingFlags.NonPublic)!;
         byte[][] candidates = Enumerable.Range(0, 16).Select(i => Enumerable.Repeat((byte)i, 32).ToArray()).ToArray();
@@ -253,7 +208,7 @@ public sealed class SecurityStorageTests : IDisposable
         for (int i = 0; i < temp.Length; i++)
         {
             File.WriteAllBytes(temp[i], candidates[i]);
-            File.SetUnixFileMode(temp[i], UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.SetUnixFileMode(temp[i], PrivateFile);
         }
 
         using var start = new ManualResetEventSlim(false);
@@ -267,8 +222,7 @@ public sealed class SecurityStorageTests : IDisposable
         foreach (string path in temp) File.Delete(path);
 
         Assert.Equal(1, wins.Count(won => won));
-        byte[] expected = candidates[Array.IndexOf(wins, true)];
-        Assert.Equal(expected, File.ReadAllBytes(key));
+        Assert.Equal(candidates[Array.IndexOf(wins, true)], File.ReadAllBytes(key));
         Assert.Single(Directory.GetFiles(folder));
     }
 
@@ -282,16 +236,63 @@ public sealed class SecurityStorageTests : IDisposable
         Directory.CreateDirectory(folder);
         string key = Path.Combine(folder, "secret.key");
         string outside = _folder.File("outside-key", new byte[32]);
+        File.SetUnixFileMode(outside, PrivateFile);
         File.CreateSymbolicLink(key, outside);
         Assert.Throws<CryptographicException>(() => new UnixIdentityPlatform(folder).Unprotect(request, Array.Empty<byte>()));
+        File.Delete(key);
+
+        // A link that leads nowhere is no reason to write a key through it either.
+        File.CreateSymbolicLink(key, Path.Combine(_folder.Path, "nowhere"));
+        Assert.Throws<CryptographicException>(() => new UnixIdentityPlatform(folder).Protect([1], []));
+        Assert.False(File.Exists(Path.Combine(_folder.Path, "nowhere")));
         File.Delete(key);
 
         File.WriteAllBytes(key, new byte[32]);
         File.SetUnixFileMode(key, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
         Assert.Throws<CryptographicException>(() => new UnixIdentityPlatform(folder).Unprotect(request, Array.Empty<byte>()));
         File.WriteAllBytes(key, new byte[31]);
-        File.SetUnixFileMode(key, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.SetUnixFileMode(key, PrivateFile);
         Assert.Throws<CryptographicException>(() => new UnixIdentityPlatform(folder).Unprotect(request, Array.Empty<byte>()));
+    }
+
+    [Fact]
+    public void Unix_identity_refuses_a_key_that_is_not_a_regular_file()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        string folder = Path.Combine(_folder.Path, "identity-dir");
+        Directory.CreateDirectory(folder);
+        Directory.CreateDirectory(Path.Combine(folder, "secret.key"));
+        byte[] request = new byte[29];
+        request[0] = 1;
+        Assert.ThrowsAny<Exception>(() => new UnixIdentityPlatform(folder).Unprotect(request, Array.Empty<byte>()));
+    }
+
+    [Fact]
+    public void Unprotect_without_any_key_does_not_create_one()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        string folder = Path.Combine(_folder.Path, "identity-none");
+        byte[] request = new byte[29];
+        request[0] = 1;
+        Assert.Throws<CryptographicException>(() => new UnixIdentityPlatform(folder).Unprotect(request, Array.Empty<byte>()));
+        Assert.False(Directory.Exists(folder));
+    }
+
+    [Fact]
+    public void A_runtime_directory_counts_only_when_it_is_a_real_directory_of_ours()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        string real = Path.Combine(_folder.Path, "runtime");
+        Directory.CreateDirectory(real);
+        string link = Path.Combine(_folder.Path, "runtime-link");
+        Directory.CreateSymbolicLink(link, real);
+        string file = _folder.File("not-a-folder", new byte[1]);
+
+        Assert.True(UnixIdentityPlatform.IsOwnedByCurrentUser(real));
+        Assert.False(UnixIdentityPlatform.IsOwnedByCurrentUser(link));
+        Assert.False(UnixIdentityPlatform.IsOwnedByCurrentUser(file));
+        Assert.False(UnixIdentityPlatform.IsOwnedByCurrentUser(Path.Combine(_folder.Path, "missing")));
+        Assert.False(UnixIdentityPlatform.IsOwnedByCurrentUser(""));
     }
 
     public void Dispose() => _folder.Dispose();

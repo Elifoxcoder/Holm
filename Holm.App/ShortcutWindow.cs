@@ -19,22 +19,25 @@ sealed class ShortcutWindow : Window
 
     ShortcutWindow(HotKeyCombo current)
     {
-        Title = "Keyboard shortcut";
+        Title = L10n.T("Keyboard shortcut");
         Width = 380;
         SizeToContent = SizeToContent.Height;
         CanResize = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        Background = HubTheme.Panel;
+        Background = HubTheme.Raised;
+        Foreground = Look.Ink;
+        FontFamily = Look.Font;
+        Fonts.ApplyRendering(this);
         var stack = new StackPanel { Margin = new Thickness(22), Spacing = 10 };
-        stack.Children.Add(new TextBlock { Text = "Press the new shortcut", FontSize = 17, FontWeight = FontWeight.SemiBold });
+        stack.Children.Add(new TextBlock { Text = L10n.T("Press the new shortcut"), FontSize = 17, FontWeight = FontWeight.SemiBold });
         stack.Children.Add(new TextBlock
         {
-            Text = "It opens and closes the notch from anywhere. Ctrl, Alt or Win with a letter, a digit, F1–F12 or Space. Esc cancels.",
+            Text = L10n.T("It opens and closes the notch from anywhere. Ctrl, Alt or Win with a letter, a digit, F1–F12 or Space. Esc cancels."),
             Foreground = HubTheme.Dim, FontSize = 12.5, TextWrapping = TextWrapping.Wrap,
         });
         _shown = new TextBlock { Text = current.ToString(), FontSize = 26, FontWeight = FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 4) };
         stack.Children.Add(_shown);
-        _hint = new TextBlock { Text = "Now: " + current, Foreground = HubTheme.Dim, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center };
+        _hint = new TextBlock { Text = L10n.T("Now: ") + current, Foreground = HubTheme.Dim, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center };
         stack.Children.Add(_hint);
         Content = stack;
         Closed += (_, _) => _result.TrySetResult(null);
@@ -70,8 +73,8 @@ sealed class ShortcutWindow : Window
         _shown.Text = combo.ToString();
         if (!combo.IsValid)
         {
-            _hint.Text = "Add Ctrl, Alt or Win (or use an F-key)";
-            _hint.Foreground = Brushes.OrangeRed;
+            _hint.Text = L10n.T("Add Ctrl, Alt or Win (or use an F-key)");
+            _hint.Foreground = HubTheme.Red;
             return;
         }
         _result.TrySetResult(combo);

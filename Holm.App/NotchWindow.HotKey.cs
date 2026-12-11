@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using Avalonia.Threading;
 using Holm.Platform;
 using WinNotch;
@@ -18,6 +19,7 @@ public sealed partial class NotchWindow
     bool _shownByShortcut;
     /// <summary>The shortcut couldn't be registered: a hidden notch stays visible, or nothing could ever open it.</summary>
     bool _hotKeyFailed;
+    DispatcherTimer? _fade;
 
     HotKeyCombo Shortcut => HotKeyCombo.Parse(_settings.HotKeyCombo);
 
@@ -39,7 +41,8 @@ public sealed partial class NotchWindow
         if (_hotKey.Start(Shortcut)) return;
         Diag.Log($"{Shortcut} is taken by another app");
         _hotKeyFailed = true;
-        if (_settings.HideNotch) ShowPeek("", $"{Shortcut} is taken by another app", "The notch stays visible · choose another shortcut in Settings", null, seconds: 8);
+        if (_settings.HideNotch)
+            ShowPeek("", L10n.Format("{0} is taken by another app", Shortcut), L10n.T("The notch stays visible · choose another shortcut in Settings"), null, seconds: 8);
     }
 
     /// <summary>The shortcut: open the notch, or close it if it's open.</summary>
@@ -59,7 +62,7 @@ public sealed partial class NotchWindow
         if (_hovered)
         {
             EndTyping();
-            SetExpanded(false); // hidden mode: hides the window again once it has closed (AfterCollapse)
+            SetExpanded(false); // hidden mode: hides the window again once it has closed
         }
         else SetExpanded(true); // stays open until the shortcut again or the mouse comes and goes
     }
@@ -81,12 +84,22 @@ public sealed partial class NotchWindow
         });
     }
 
-    /// <summary>Any peek or message on its way: gone, so it can't show over the opening or closing notch.</summary>
+    /// <summary>Any peek, message or idle task card on its way: gone, so it can't show over the opening or closing notch.</summary>
     void ClearPopOuts()
     {
         _peekTimer.Stop();
         _peekActive = false;
         _peekMessage = false;
+        _volumeTimer.Stop();
+        _volumePeek = false;
+        if (_taskVisible && !_busy && _streamOffer == null)
+        {
+            _taskHide.Stop();
+            _primaryAction = _secondaryAction = _extraAction = null;
+            StopTaskGif();
+            _taskGif = null;
+            _taskVisible = false;
+        }
     }
 
     void ShowNotchWindow(bool fadeIn = false)
@@ -100,15 +113,14 @@ public sealed partial class NotchWindow
         if (fadeIn) FadeWindow(to: 1, ms: 160);
     }
 
-    DispatcherTimer? _fade;
-
     /// <summary>The whole notch window fades (ease-out), alongside the notch's own spring; at once without animations.</summary>
     void FadeWindow(double to, int ms, Action? done = null)
     {
         _fade?.Stop();
+        _fade = null;
         if (!_settings.Animations) { Opacity = to; done?.Invoke(); return; }
         double from = Opacity;
-        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var clock = Stopwatch.StartNew();
         var fade = _fade = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
         fade.Tick += (_, _) =>
         {
@@ -136,6 +148,8 @@ public sealed partial class NotchWindow
         }
         else
         {
+            _fade?.Stop();
+            _fade = null;
             Opacity = 1;
             ShowNotchWindow();
         }
@@ -163,19 +177,27 @@ public sealed partial class NotchWindow
     {
         var old = Shortcut;
         _hotKey.Stop(); // pressing the old one in the dialog must not toggle the notch
-        var picked = await ShortcutWindow.AskAsync(_settingsWindow, old);
-        if (picked == null || picked == old) { StartHotKey(); return; }
-        _settings.HotKeyCombo = picked.ToString();
-        StartHotKey();
-        if (_hotKeyFailed)
+        try
         {
-            _settings.HotKeyCombo = old.ToString();
+            var picked = await ShortcutWindow.AskAsync(_settingsWindow, old);
+            if (picked == null || picked == old) { StartHotKey(); return; }
+            _settings.HotKeyCombo = picked.ToString();
             StartHotKey();
-            ShowPeek("", $"{picked} is taken by another app", $"The shortcut stays {old}", null, seconds: 6);
-            return;
+            if (_hotKeyFailed)
+            {
+                _settings.HotKeyCombo = old.ToString();
+                StartHotKey();
+                ShowPeek("", L10n.Format("{0} is taken by another app", picked), L10n.Format("The shortcut stays {0}", old), null, seconds: 6);
+                return;
+            }
+            _settings.Save();
+            Diag.Log($"Shortcut is now {picked}");
+            if (!HiddenByChoice) ShowPeek("", L10n.Format("Shortcut: {0}", picked), L10n.T("Opens and closes the notch from anywhere"), null, seconds: 4);
         }
-        _settings.Save();
-        Diag.Log($"Shortcut is now {picked}");
-        if (!HiddenByChoice) ShowPeek("", $"Shortcut: {picked}", "Opens and closes the notch from anywhere", null, seconds: 4);
+        catch (Exception ex)
+        {
+            Diag.Error(ex);
+            StartHotKey();
+        }
     }
 }

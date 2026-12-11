@@ -41,7 +41,7 @@ sealed class StartPage : HubView
     readonly Canvas _dropLayer = new() { IsHitTestVisible = false };
     readonly Border _dropLine = new() { Height = 2, CornerRadius = new CornerRadius(1), Background = HubTheme.Accent, IsVisible = false };
     readonly List<(string Section, Border Row)> _rows = new();
-    readonly StackPanel _toolStrip = new() { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+    readonly StackPanel _toolStrip = new() { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
     readonly TextBlock _toolName = new() { FontSize = 12, Foreground = HubTheme.Dim, Margin = new Thickness(2, 8, 0, 0), TextWrapping = TextWrapping.Wrap };
     readonly CheckBox _showTool = new() { FontSize = 12, Margin = new Thickness(2, 4, 0, 0) };
     readonly Button _toolLeft, _toolRight, _reset;
@@ -53,6 +53,10 @@ sealed class StartPage : HubView
     bool _dragging;
     int _dropIndex = -1;
 
+    // A tool being dragged along the bar: which, its chip, and where the pointer went down.
+    (string Tool, Border Chip, double StartX)? _toolPress;
+    bool _toolDragging;
+
     public StartPage(Func<HomeLayout> read, Action<HomeLayout> apply, IReadOnlyList<BarTool> tools, IReadOnlyList<SettingsSwitch> switches)
     {
         _read = read;
@@ -63,26 +67,38 @@ sealed class StartPage : HubView
 
         // ── the sections ──
         var left = new StackPanel();
-        left.Children.Add(HubTheme.Caption("Sections, top to bottom"));
+        left.Children.Add(HubTheme.Caption(L10n.T("Sections, top to bottom")));
         _dropLayer.Children.Add(_dropLine);
         var listArea = new Grid { Children = { _list, _dropLayer } };
         left.Children.Add(Card(listArea));
-        left.Children.Add(Note("Drag a section to move it, or use its arrows. The eye hides a section, and the double arrow swaps its left and right side."));
+        left.Children.Add(Note(L10n.T("Drag or use arrows to reorder. The eye hides a section; the double arrow swaps sides.")));
         _list.PointerMoved += (_, e) => DragTo(e);
         _list.PointerReleased += (_, e) => Drop(e);
         _list.PointerCaptureLost += (_, _) => EndDrag();
 
         // ── the tools ──
         left.Children.Add(new Border { Height = 18 });
-        left.Children.Add(HubTheme.Caption("Tool bar, left to right"));
-        _toolLeft = IconButton(SideChevron(left: true), "Move left", () => MoveTool(-1));
-        _toolRight = IconButton(SideChevron(left: false), "Move right", () => MoveTool(1));
-        var toolRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        toolRow.Children.Add(_toolStrip);
-        var moves = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+        left.Children.Add(HubTheme.Caption(L10n.T("Tool bar, left to right")));
+        _toolStrip.PointerMoved += (_, e) => DragTool(e);
+        _toolStrip.PointerReleased += (_, e) => DropTool(e);
+        _toolStrip.PointerCaptureLost += (_, _) =>
+        {
+            if (_toolPress == null) return;
+            EndToolDrag();
+            Refresh(); // the chip back as it was
+        };
+        _toolLeft = IconButton(SideChevron(left: true), L10n.T("Move left"), () => MoveTool(-1));
+        _toolRight = IconButton(SideChevron(left: false), L10n.T("Move right"), () => MoveTool(1));
+        var toolRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,10,Auto") };
+        toolRow.Children.Add(new Viewbox
+        {
+            Child = _toolStrip, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, ClipToBounds = true,
+        });
+        var moves = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         moves.Children.Add(_toolLeft);
         moves.Children.Add(_toolRight);
-        Grid.SetColumn(moves, 1);
+        Grid.SetColumn(moves, 2);
         toolRow.Children.Add(moves);
         var toolCard = new StackPanel { Margin = Look.Pick(new Thickness(2, 10, 2, 10), new Thickness(12, 12, 12, 10)) };
         toolCard.Children.Add(toolRow);
@@ -109,10 +125,10 @@ sealed class StartPage : HubView
 
         // ── the picture ──
         var right = new StackPanel { Width = PreviewWidth, VerticalAlignment = VerticalAlignment.Top };
-        right.Children.Add(HubTheme.Caption("Preview"));
+        right.Children.Add(HubTheme.Caption(L10n.T("Preview")));
         right.Children.Add(_preview);
-        right.Children.Add(Note("Without music. The activity and the shelf show only while there is something in them."));
-        _reset = HubTheme.Action("Reset to default");
+        right.Children.Add(Note(L10n.T("Preview without music. Empty sections stay hidden.")));
+        _reset = HubTheme.Action(L10n.T("Reset to default"));
         _reset.Margin = new Thickness(0, 14, 0, 0);
         _reset.Click += (_, _) => Change(_ => HomeLayout.Usual);
         right.Children.Add(_reset);
@@ -128,19 +144,19 @@ sealed class StartPage : HubView
     /// <summary>What each section is called, says, and looks like in the list.</summary>
     static (string Title, string Help, string Glyph, Color Color) Describe(string section) => section switch
     {
-        HomeLayout.Tools => ("Tool bar", "Notes, reminders, calculator and more, with the sleep timer", "", Color.FromRgb(0x5E, 0x5C, 0xE6)),
-        HomeLayout.Main => ("Player and clock", "The music while it plays, otherwise the time, date and weather", "", Color.FromRgb(0xFF, 0x37, 0x5F)),
-        HomeLayout.Today => ("Reminder and note", "Two cards, while no music plays", "", Color.FromRgb(0xFF, 0x9F, 0x0A)),
-        HomeLayout.Live => ("Activity", "Messages, downloads, drives, calls and the timer, when there are any", "", Color.FromRgb(0x34, 0xC7, 0x59)),
-        HomeLayout.Shelf => ("Shelf", "Files parked on the notch, when there are any", "", Color.FromRgb(0x8E, 0x8E, 0x93)),
-        _ => ("Battery and volume", "Batteries, Bluetooth, sound output and the volume", "", Color.FromRgb(0x0A, 0x84, 0xFF)),
+        HomeLayout.Tools => (L10n.T("Tool bar"), L10n.T("Quick tools and sleep timer."), "", Color.FromRgb(0x5E, 0x5C, 0xE6)),
+        HomeLayout.Main => (L10n.T("Player and clock"), L10n.T("Shows the clock when music stops."), "", Color.FromRgb(0xFF, 0x37, 0x5F)),
+        HomeLayout.Today => (L10n.T("Reminder and note"), L10n.T("Visible when music stops."), "", Color.FromRgb(0xFF, 0x9F, 0x0A)),
+        HomeLayout.Live => ("Activity", L10n.T("Messages, transfers, calls and timers."), "", Color.FromRgb(0x34, 0xC7, 0x59)),
+        HomeLayout.Shelf => (L10n.T("Shelf"), L10n.T("Files saved for later."), "", Color.FromRgb(0x8E, 0x8E, 0x93)),
+        _ => (L10n.T("Battery and volume"), L10n.T("Bluetooth and audio controls."), "", Color.FromRgb(0x0A, 0x84, 0xFF)),
     };
 
     static string SwapTip(string section) => section switch
     {
-        HomeLayout.Main => "Swap sides: the weather left of the clock, the cover right of the title",
-        HomeLayout.Today => "Swap sides: the note first",
-        _ => "Swap sides: the volume on the left",
+        HomeLayout.Main => L10n.T("Swap sides: the weather left of the clock, the cover right of the title"),
+        HomeLayout.Today => L10n.T("Swap sides: the note first"),
+        _ => L10n.T("Swap sides: the volume on the left"),
     };
 
     /// <summary>Applies a change at once: from what's saved now, so nothing that changed meanwhile is lost.</summary>
@@ -217,11 +233,11 @@ sealed class StartPage : HubView
         else actions.Children.Add(Gap());
         if (HomeLayout.CanHide.Contains(section))
             actions.Children.Add(IconButton(HubTheme.Glyph(hidden ? "" : "", 14, hidden ? HubTheme.Dim : Look.Ink),
-                hidden ? "Show" : "Hide", () => Change(l => l.Hide(section, !hidden))));
+                hidden ? L10n.T("Show") : "Hide", () => Change(l => l.Hide(section, !hidden))));
         else actions.Children.Add(Gap());
-        var up = IconButton(UpDownChevron(up: true), "Move up", () => Change(l => l.Move(section, index - 1)));
+        var up = IconButton(UpDownChevron(up: true), L10n.T("Move up"), () => Change(l => l.Move(section, index - 1)));
         up.IsEnabled = index > 0;
-        var down = IconButton(UpDownChevron(up: false), "Move down", () => Change(l => l.Move(section, index + 1)));
+        var down = IconButton(UpDownChevron(up: false), L10n.T("Move down"), () => Change(l => l.Move(section, index + 1)));
         down.IsEnabled = index < count - 1;
         actions.Children.Add(up);
         actions.Children.Add(down);
@@ -315,17 +331,20 @@ sealed class StartPage : HubView
             bool hidden = _layout.IsToolHidden(name);
             var chip = new Border
             {
-                Width = 32, Height = 32, CornerRadius = new CornerRadius(Look.Pick(2, HubTheme.Round(9))), Cursor = new Cursor(StandardCursorType.Hand),
+                Width = 30, Height = 30, CornerRadius = new CornerRadius(Look.Pick(2, HubTheme.Round(9))), Cursor = new Cursor(StandardCursorType.Hand),
                 Background = picked ? HubTheme.Selected : Brushes.Transparent, BorderBrush = picked ? HubTheme.Accent : HubTheme.Line,
                 BorderThickness = new Thickness(picked ? 1.5 : 1), Opacity = tool.On && !hidden ? 1 : 0.4,
                 Child = Center(tool.Icon(picked ? Look.Ink : HubTheme.Dim, 15)),
             };
             ToolTip.SetTip(chip, hidden ? tool.Title + " (hidden)" : tool.On ? tool.Title : tool.Title + " (switched off)");
-            chip.PointerReleased += (_, e) =>
+            // A click picks the tool; a drag moves it along the bar (the strip keeps the pointer meanwhile).
+            chip.PointerPressed += (_, e) =>
             {
-                if (e.InitialPressMouseButton != MouseButton.Left) return;
-                _tool = name;
-                Refresh();
+                if (!e.GetCurrentPoint(chip).Properties.IsLeftButtonPressed) return;
+                _toolPress = (name, chip, e.GetPosition(_toolStrip).X);
+                _toolDragging = false;
+                e.Pointer.Capture(_toolStrip);
+                e.Handled = true;
             };
             _toolStrip.Children.Add(chip);
         }
@@ -335,9 +354,51 @@ sealed class StartPage : HubView
         var chosen = _tools.FirstOrDefault(t => t.Name == _tool);
         _showTool.IsEnabled = chosen is { On: true } || chosen?.Enable != null;
         _showTool.IsChecked = chosen is { On: true } && !_layout.IsToolHidden(_tool);
-        _showTool.Content = chosen == null ? "Show in tool bar" : $"Show {chosen.Title} in tool bar";
+        _showTool.Content = chosen == null ? L10n.T("Show in tool bar") : L10n.Format("Show {0} in tool bar", chosen.Title);
         _toolName.Text = chosen is { On: false } ? chosen.DisabledHint : null;
         _toolName.IsVisible = _toolName.Text != null;
+    }
+
+    void DragTool(PointerEventArgs e)
+    {
+        if (_toolPress is not { } press) return;
+        double x = e.GetPosition(_toolStrip).X;
+        if (!_toolDragging)
+        {
+            if (Math.Abs(x - press.StartX) < 4) return;
+            _toolDragging = true;
+            press.Chip.Opacity = 0.7;
+            press.Chip.ZIndex = 1;
+            press.Chip.RenderTransform = new TranslateTransform();
+        }
+        if (press.Chip.RenderTransform is TranslateTransform move) move.X = x - press.StartX;
+    }
+
+    void DropTool(PointerReleasedEventArgs e)
+    {
+        if (_toolPress is not { } press) return;
+        double x = e.GetPosition(_toolStrip).X;
+        bool dragged = _toolDragging;
+        // Where it lands: after every other chip whose middle is left of the pointer, counted without it (HomeLayout.MoveTool).
+        var others = _toolStrip.Children.Where(chip => chip != press.Chip).ToList();
+        int index = others.Count(chip => chip.Bounds.X + chip.Bounds.Width / 2 < x);
+        EndToolDrag();
+        e.Pointer.Capture(null);
+        _tool = press.Tool;
+        if (dragged) Change(l => l.MoveTool(press.Tool, index));
+        else Refresh();
+    }
+
+    void EndToolDrag()
+    {
+        if (_toolPress is { } press)
+        {
+            press.Chip.Opacity = 1;
+            press.Chip.ZIndex = 0;
+            press.Chip.RenderTransform = null;
+        }
+        _toolPress = null;
+        _toolDragging = false;
     }
 
     void MoveTool(int step)

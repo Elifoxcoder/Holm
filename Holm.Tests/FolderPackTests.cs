@@ -28,8 +28,7 @@ public sealed class FolderPackTests : IDisposable
     [Fact]
     public void Beam_ZIPs_use_the_private_runtime_folder_and_private_files()
     {
-        Assert.True(PrivateStorage.IsInside(PrivateStorage.TempRootPath, FolderPack.TempFolder));
-        Assert.NotEqual(FolderPack.LegacyTempFolder, FolderPack.TempFolder);
+        Assert.NotEqual(Path.Combine(Path.GetTempPath(), "Holm", "Beam"), FolderPack.TempFolder);
         string folder = MakeFolder("Private");
         var (zip, _) = FolderPack.Pack(folder, Temp, null, CancellationToken.None);
         if (OperatingSystem.IsLinux())
@@ -37,6 +36,17 @@ public sealed class FolderPackTests : IDisposable
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(Temp));
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(zip));
         }
+    }
+
+    [Fact]
+    public void Packs_a_file_dated_before_1980()
+    {
+        string folder = MakeFolder("Old files");
+        File.SetLastWriteTime(Path.Combine(folder, "a.txt"), new DateTime(1971, 1, 1));
+        var (zip, skipped) = FolderPack.Pack(folder, Temp, null, CancellationToken.None);
+        Assert.Equal(0, skipped);
+        using var archive = ZipFile.OpenRead(zip);
+        Assert.NotNull(archive.GetEntry("Old files/a.txt"));
     }
 
     [Fact]

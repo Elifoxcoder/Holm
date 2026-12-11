@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Globalization;
 
 namespace Holm.Platform;
 
@@ -24,13 +24,11 @@ public sealed record HotKeyCombo(HotKeyModifiers Modifiers, string Key)
 {
     public static readonly HotKeyCombo Default = new(HotKeyModifiers.Ctrl, "H");
 
-    static readonly string[] Order = { "Ctrl", "Alt", "Shift", "Win" };
-
     /// <summary>Whether <paramref name="key"/> is one the combination may use: A–Z, 0–9, F1–F12, Space.</summary>
     public static bool IsKey(string? key)
         => key is { Length: 1 } && (key[0] is >= 'A' and <= 'Z' or >= '0' and <= '9')
            || key == "Space"
-           || key is { Length: 2 or 3 } && key[0] == 'F' && int.TryParse(key[1..], out int n) && n is >= 1 and <= 12;
+           || key is { Length: 2 or 3 } && key[0] == 'F' && int.TryParse(key[1..], NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n is >= 1 and <= 12;
 
     public bool IsFunctionKey => Key.Length > 1 && Key[0] == 'F';
 
@@ -72,7 +70,7 @@ public sealed record HotKeyCombo(HotKeyModifiers Modifiers, string Key)
 
     /// <summary>Windows: the virtual-key code (RegisterHotKey).</summary>
     public uint WindowsVirtualKey => Key == "Space" ? 0x20u
-        : IsFunctionKey ? 0x70u + (uint)(int.Parse(Key[1..]) - 1)
+        : IsFunctionKey ? 0x70u + (uint)(int.Parse(Key[1..], CultureInfo.InvariantCulture) - 1)
         : Key[0];
 
     /// <summary>Windows: MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4, MOD_WIN 8.</summary>
@@ -81,7 +79,7 @@ public sealed record HotKeyCombo(HotKeyModifiers Modifiers, string Key)
 
     /// <summary>X11: the keysym (lowercase letters, digits, XK_F1…, XK_space).</summary>
     public int X11Keysym => Key == "Space" ? 0x20
-        : IsFunctionKey ? 0xFFBE + int.Parse(Key[1..]) - 1
+        : IsFunctionKey ? 0xFFBE + int.Parse(Key[1..], CultureInfo.InvariantCulture) - 1
         : char.ToLowerInvariant(Key[0]);
 
     /// <summary>X11: ShiftMask 1, ControlMask 4, Mod1 (Alt) 8, Mod4 (Super) 64.</summary>

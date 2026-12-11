@@ -14,12 +14,14 @@ public sealed unsafe class WindowsHotKeyPlatform : IHotKeyPlatform
     static ushort _class;
     IntPtr _window;
     bool _registered;
+    HotKeyCombo? _combo;
 
     public event Action? Pressed;
 
     public bool Start(HotKeyCombo? combo = null)
     {
         combo ??= HotKeyCombo.Default;
+        if (!combo.IsValid) combo = HotKeyCombo.Default;
         _current = this;
         if (_window == IntPtr.Zero)
         {
@@ -40,7 +42,13 @@ public sealed unsafe class WindowsHotKeyPlatform : IHotKeyPlatform
             _window = CreateWindowExW(0, (IntPtr)_class, IntPtr.Zero, 0, 0, 0, 0, 0, HwndMessage, IntPtr.Zero, instance, IntPtr.Zero);
             if (_window == IntPtr.Zero) return false;
         }
-        if (!_registered) _registered = RegisterHotKey(_window, HotKeyId, combo.WindowsModifiers | ModNoRepeat, combo.WindowsVirtualKey);
+        if (_registered)
+        {
+            if (combo == _combo) return true;
+            Stop();
+        }
+        _registered = RegisterHotKey(_window, HotKeyId, combo.WindowsModifiers | ModNoRepeat, combo.WindowsVirtualKey);
+        _combo = _registered ? combo : null;
         return _registered;
     }
 
@@ -49,6 +57,7 @@ public sealed unsafe class WindowsHotKeyPlatform : IHotKeyPlatform
         if (!_registered) return;
         UnregisterHotKey(_window, HotKeyId);
         _registered = false;
+        _combo = null;
     }
 
     [UnmanagedCallersOnly]

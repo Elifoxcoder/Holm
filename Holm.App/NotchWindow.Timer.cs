@@ -28,6 +28,8 @@ public sealed partial class NotchWindow
 
     // Timer: a timer runs and nothing plays
     readonly Grid _timerView = new() { Margin = new Thickness(14, 0) };
+    readonly TextBlock _timerGlyph = TimerIcon(), _timerRowGlyph = TimerIcon();
+    readonly WinterCandle _timerCandle = Candle(), _timerRowCandle = Candle(), _compactTimerCandle = Candle();
     readonly TextBlock _timerText = new() { FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = TimerOrange, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
     /// <summary>In the compact player, a running timer takes the equalizer's place.</summary>
     readonly TextBlock _compactTimer = new() { FontSize = 13, FontWeight = FontWeight.SemiBold, Foreground = TimerOrange, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, IsVisible = false };
@@ -38,17 +40,38 @@ public sealed partial class NotchWindow
     readonly TextBlock _timerRowLength = new() { FontSize = 12, Foreground = Dim, Margin = new Thickness(10, 1, 0, 0), VerticalAlignment = VerticalAlignment.Center };
     readonly TextBlock _timerPauseIcon = new() { Text = "", FontFamily = IconFont, FontSize = 13 };
 
-    readonly MenuItem _menuTimer = new() { Header = "Timer" };
+    readonly MenuItem _menuTimer = new() { Header = L10n.T("Timer") };
     bool _menuOpen;
+
+    static TextBlock TimerIcon() => new()
+    {
+        Text = TimerGlyph, FontFamily = IconFont, FontSize = 14, Foreground = TimerOrange, VerticalAlignment = VerticalAlignment.Center,
+        HorizontalAlignment = HorizontalAlignment.Left,
+    };
+
+    static WinterCandle Candle() => new()
+    {
+        Width = 14, Height = 16, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
+        IsVisible = false, IsHitTestVisible = false,
+    };
+
+    void RefreshTimerCandle()
+    {
+        bool show = _timer != null && _shownWinter.HasFlag(WinterFeature.TimerCandle);
+        _timerCandle.IsVisible = _timerRowCandle.IsVisible = _compactTimerCandle.IsVisible = show;
+        _timerGlyph.IsVisible = _timerRowGlyph.IsVisible = !show;
+    }
 
     void BuildTimer()
     {
         _timerTick.Tick += (_, _) => OnTimerTick();
 
-        _timerView.Children.Add(new TextBlock { Text = TimerGlyph, FontFamily = IconFont, FontSize = 14, Foreground = TimerOrange, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center });
+        _timerView.Children.Add(_timerGlyph);
+        _timerView.Children.Add(_timerCandle);
         _timerView.Children.Add(_timerText);
 
-        _timerRow.Children.Add(new TextBlock { Text = TimerGlyph, FontFamily = IconFont, FontSize = 14, Foreground = TimerOrange, VerticalAlignment = VerticalAlignment.Center });
+        _timerRow.Children.Add(_timerRowGlyph);
+        _timerRow.Children.Add(_timerRowCandle);
         var texts = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
         texts.Children.Add(_timerRowText);
         texts.Children.Add(_timerRowLength);
@@ -71,21 +94,21 @@ public sealed partial class NotchWindow
     /// </summary>
     void BuildContextMenu()
     {
-        var quit = new MenuItem { Header = "Quit" };
+        var quit = new MenuItem { Header = L10n.T("Quit") };
         quit.Click += (_, _) => (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.Shutdown();
-        var settings = new MenuItem { Header = "Settings…" };
+        var settings = new MenuItem { Header = L10n.T("Settings…") };
         settings.Click += (_, _) => OpenSettings();
-        var bounceLevel = new MenuItem { Header = "Bounce" };
-        var weather = new MenuItem { Header = "Weather" };
-        var collapsedSize = new MenuItem { Header = "Collapsed size" };
-        var expandedSize = new MenuItem { Header = "Expanded size" };
-        var expandedWidth = new MenuItem { Header = "Expanded width" };
-        var ai = new MenuItem { Header = "AI button" };
-        var messages = new MenuItem { Header = "Messages" };
-        var quiet = new MenuItem { Header = "Quiet hours" };
-        var startPage = new MenuItem { Header = "Start page…" };
+        var bounceLevel = new MenuItem { Header = L10n.T("Bounce") };
+        var weather = new MenuItem { Header = L10n.T("Weather") };
+        var collapsedSize = new MenuItem { Header = L10n.T("Collapsed size") };
+        var expandedSize = new MenuItem { Header = L10n.T("Expanded size") };
+        var expandedWidth = new MenuItem { Header = L10n.T("Expanded width") };
+        var ai = new MenuItem { Header = L10n.T("AI button") };
+        var messages = new MenuItem { Header = L10n.T("Messages") };
+        var quiet = new MenuItem { Header = L10n.T("Quiet hours") };
+        var startPage = new MenuItem { Header = L10n.T("Start page…") };
         startPage.Click += (_, _) => Dispatcher.UIThread.Post(() => ShowHub(StartPage.Key), DispatcherPriority.Background);
-        var customize = new MenuItem { Header = "Customize" };
+        var customize = new MenuItem { Header = L10n.T("Customize") };
         customize.Items.Add(startPage);
         customize.Items.Add(new Separator());
         customize.Items.Add(messages);
@@ -96,14 +119,14 @@ public sealed partial class NotchWindow
         customize.Items.Add(expandedSize);
         customize.Items.Add(expandedWidth);
         customize.Items.Add(bounceLevel);
-        var beamText = new MenuItem { Header = "Beam text" };
-        var receive = new MenuItem { Header = "Receive with copied code" };
+        var beamText = new MenuItem { Header = L10n.T("Beam text") };
+        var receive = new MenuItem { Header = L10n.T("Receive with copied code") };
         receive.Click += (_, _) => _ = ReceiveCopiedCodeAsync();
-        var fromPhone = new MenuItem { Header = "Receive from phone…" };
+        var fromPhone = new MenuItem { Header = L10n.T("Receive from phone…") };
         fromPhone.Click += (_, _) => Dispatcher.UIThread.Post(ReceiveFromPhone, DispatcherPriority.Background);
-        var hub = new MenuItem { Header = "Friends and chat…" };
+        var hub = new MenuItem { Header = L10n.T("Friends and chat…") };
         hub.Click += (_, _) => Dispatcher.UIThread.Post(() => OpenChat(null), DispatcherPriority.Background);
-        var network = new MenuItem { Header = "Wi-Fi and speed test…" };
+        var network = new MenuItem { Header = L10n.T("Wi-Fi and speed test…") };
         network.Click += (_, _) => Dispatcher.UIThread.Post(() => ShowHub("network"), DispatcherPriority.Background);
         var mute = new MenuItem { Header = MutePopOutsLabel, ToggleType = MenuItemToggleType.CheckBox };
         mute.Click += (_, _) => SetMutePopOuts(!_settings.MutePopOuts);
@@ -194,6 +217,7 @@ public sealed partial class NotchWindow
     void ShowTimer()
     {
         var timer = _timer;
+        RefreshTimerCandle();
         bool shown = timer != null;
         if (_compactTimer.IsVisible != shown)
         {
@@ -222,7 +246,7 @@ public sealed partial class NotchWindow
         }
         double opacity = timer.Paused ? 0.5 : 1;
         _compactTimer.Opacity = _timerText.Opacity = _timerRowText.Opacity = opacity;
-        _timerRowLength.Text = timer.Paused ? "Paused" : Countdown.Describe(timer.Length);
+        _timerRowLength.Text = timer.Paused ? L10n.T("Paused") : Countdown.Describe(timer.Length);
         _timerPauseIcon.Text = timer.Paused ? "" : "";
 
         if (timer.Paused)
@@ -258,17 +282,17 @@ public sealed partial class NotchWindow
     {
         _timer = null;
         ShowTimer();
-        Diag.Log("Timer done");
+        Diag.Log(L10n.T("Timer done"));
         _sound.PlayAlarm();
         Achieve(AchievementBook.Timers);
         string length = Countdown.Describe(timer.Length);
         if (_busy)
         {
             // A transfer is showing: don't take its place.
-            ShowPeek(TimerGlyph, "Timer done", length, null, seconds: 8, glyphBrush: TimerOrange);
+            ShowPeek(TimerGlyph, L10n.T("Timer done"), length, null, seconds: 8, glyphBrush: TimerOrange);
             return;
         }
-        ShowTask(TimerGlyph, TimerOrange, "Timer done", length + (length.StartsWith("1 ") ? " is up" : " are up"), null,
+        ShowTask(TimerGlyph, TimerOrange, L10n.T("Timer done"), length + (length.StartsWith("1 ") ? " is up" : " are up"), null,
                  ("+5 min", () => { HideTask(); StartTimer(TimeSpan.FromMinutes(5)); }), ("OK", HideTask));
         _taskHide.Interval = TimeSpan.FromSeconds(30);
         _taskHide.Start();
@@ -287,14 +311,14 @@ public sealed partial class NotchWindow
 
         if (_timer is { } timer)
         {
-            _menuTimer.Header = $"Timer · {Countdown.Format(timer.Remaining(DateTime.UtcNow))}";
+            _menuTimer.Header = L10n.Format("Timer · {0}", Countdown.Format(timer.Remaining(DateTime.UtcNow)));
             Add(timer.Paused ? "Resume" : "Pause", ToggleTimerPause);
             Add("+1 minute", () => AddTimerTime(TimeSpan.FromMinutes(1)));
             Add("+5 minutes", () => AddTimerTime(TimeSpan.FromMinutes(5)));
             Add("Stop", StopTimer);
             return;
         }
-        _menuTimer.Header = "Timer";
+        _menuTimer.Header = L10n.T("Timer");
         foreach (int minutes in TimerMinutes)
         {
             var length = TimeSpan.FromMinutes(minutes);
