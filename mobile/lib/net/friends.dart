@@ -27,6 +27,8 @@ bool isRetiredServer(String? server) {
   return n != null && retiredServers.contains(n.toLowerCase());
 }
 const _userAgent = 'Holm-Friends/1';
+const _clientHeaderName = 'X-Holm-Client';
+const _clientHeaderValue = 'holynotch/1.4.21';
 
 class Friend {
   String name;
@@ -47,16 +49,32 @@ class Friend {
 }
 
 class Identity {
+  static const _topicAlphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+
   final String name;
   final String topic;
   final EcKey key;
 
   Identity(this.name, this.topic, this.key);
 
+  /// The inbox a read token owns: "wnf-" and 26 letters from its SHA-256 (FriendIdentity.InboxFor / relay/src/notes.js).
+  static String inboxFor(String readToken) {
+    final digest = sha256(utf8.encode(readToken));
+    return 'wnf-${[for (var i = 0; i < 26; i++) _topicAlphabet[digest[i] & 31]].join()}';
+  }
+
   factory Identity.create(String name) {
-    const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
-    final topic = 'wnf-${randomBytes(26).map((b) => alphabet[b & 31]).join()}';
-    return Identity(name, topic, EcKey.generate());
+    final key = EcKey.generate();
+    final v2 = base64Url(hmacSha256(bigIntBytes(key.d, 32), utf8.encode('Holm relay read v2')));
+    return Identity(name, inboxFor(v2), key);
+  }
+
+  /// Deterministic 256-bit base64url read token (v2 for self-certifying inboxes, v1 for legacy random topics).
+  String get relayReadToken {
+    final priv = bigIntBytes(key.d, 32);
+    final v2 = base64Url(hmacSha256(priv, utf8.encode('Holm relay read v2')));
+    if (inboxFor(v2) == topic) return v2;
+    return base64Url(hmacSha256(priv, utf8.encode('Holm relay read v1\x00$topic')));
   }
 
   Identity withName(String name) => Identity(name, topic, key);
@@ -290,7 +308,7 @@ class Notes {
       'F': from ?? me.name,
       'T': unixNow(),
       ...fields,
-      if (withNoteId) 'J': isNoteId(fields['J'] as String?) ? fields['J'] : base64Url(randomBytes(16)),
+      if (withNoteId) 'J': isNoteId(fields['J'] as String?) ? fields['J'] : base64Url(randomBytes(12)),
     }..removeWhere((_, v) => v == null);
     final plain = utf8.encode(jsonEncode(dto));
     final nonce = randomBytes(12);
@@ -300,13 +318,14 @@ class Notes {
     return '$prefix${me.publicKey} ${base64Url(concat([nonce, tag, ct]))}';
   }
 
+  /// Accepts both 12-byte (16-char) desktop nonces and 16-byte (22-char) note ids (FriendNotes.CleanNonce).
   static bool isNoteId(String? id) {
-    if (id == null || !RegExp(r'^[A-Za-z0-9_-]{22}$').hasMatch(id)) return false;
-    try {
-      return fromBase64Url(id).length == 16;
-    } catch (_) {
-      return false;
+    if (id == null || id.length < 8 || id.length > 64) return false;
+    for (var i = 0; i < id.length; i++) {
+      final c = id.codeUnitAt(i);
+      if (c < 0x21 || c > 0x7e) return false;
     }
+    return true;
   }
 
   /// Mirrored notes have different transport ids. New notes carry an authenticated id; old notes without one use a
@@ -414,6 +433,49 @@ class Invite {
   }
 }
 
+const _trustedGifHosts = {
+  'klipy.com',
+  'www.klipy.com',
+  'static.klipy.com',
+  'media.klipy.com',
+  'media.giphy.com',
+  'media0.giphy.com',
+  'media1.giphy.com',
+  'media2.giphy.com',
+  'media3.giphy.com',
+  'media4.giphy.com',
+  'i.giphy.com',
+  'media.tenor.com',
+  'c.tenor.com',
+  'media1.tenor.com',
+  'media2.tenor.com',
+};
+
+/// True if [host] is an allowlisted KLIPY, GIPHY or Tenor GIF CDN host (ChatGif.IsTrustedHost).
+bool isTrustedGifHost(String? host) {
+  if (host == null || host.isEmpty) return false;
+  var h = host.toLowerCase();
+  while (h.endsWith('.')) {
+    h = h.substring(0, h.length - 1);
+  }
+  return _trustedGifHosts.contains(h) || h.endsWith('.klipy.com');
+}
+
+/// Validates a GIF link: https on a trusted CDN host, default port, no userinfo, <= 600 chars (ChatGif.Clean).
+String? cleanGifUrl(String? url) {
+  if (url == null) return null;
+  final text = url.trim();
+  if (text.isEmpty || text.length > 600) return null;
+  if (text.runes.any((r) => r <= 0x20 || r == 0x7f)) return null;
+  final uri = Uri.tryParse(text);
+  if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.authority.contains('@')) {
+    return null;
+  }
+  if (uri.hasPort && uri.port != 443) return null;
+  if (!isTrustedGifHost(uri.host)) return null;
+  return uri.toString();
+}
+
 /// Leaving notes in inboxes and following our own. Every request is HTTPS, HTTP redirects are refused, and the socket
 /// is pinned to a resolved public IP while TLS still verifies the original host name.
 class Inbox {
@@ -448,6 +510,7 @@ class Inbox {
   static Future<void> _postTo(String server, String topic, String note, bool keep) async {
     try {
       final req = await _http.postUrl(_endpoint(server, topic))..followRedirects = false;
+      req.headers.set(_clientHeaderName, _clientHeaderValue);
       req.headers.contentType = ContentType('text', 'plain', charset: 'utf-8');
       if (!keep) req.headers.set('Cache', 'no');
       req.add(utf8.encode(note));
@@ -467,6 +530,7 @@ class Inbox {
   static Future<List<InboxEvent>> poll(String server, String topic, String since) async {
     final url = _endpoint(server, topic, '/json?poll=1&since=${Uri.encodeComponent(since)}');
     final req = await _http.getUrl(url)..followRedirects = false;
+    req.headers.set(_clientHeaderName, _clientHeaderValue);
     final res = await req.close().timeout(const Duration(seconds: 20));
     final body = await readBoundedUtf8(res, maxBytes: maxPollBytes);
     if (res.statusCode != 200) throw HttpException('${_host(server)} answered ${res.statusCode}');
@@ -474,12 +538,16 @@ class Inbox {
   }
 
   /// Follows our inbox on the relay with a WebSocket: kept notes since [since], then each new one.
-  static Future<WebSocket> follow(String topic, int? since, {String server = relayServer}) {
+  static Future<WebSocket> follow(String topic, int? since, {String? readToken, String server = relayServer}) {
     final normalized = normalizeHttpsServer(server);
     if (normalized == null) throw const HttpException('The friend inbox URL is not allowed.');
     return WebSocket.connect(
       '${normalized.replaceFirst('https://', 'wss://')}/${Uri.encodeComponent(topic)}/ws${since != null ? '?since=$since' : ''}',
-      headers: {'User-Agent': _userAgent},
+      headers: {
+        'User-Agent': _userAgent,
+        _clientHeaderName: _clientHeaderValue,
+        if (readToken != null && readToken.isNotEmpty) 'X-Holm-Read-Token': readToken,
+      },
       customClient: _http,
     ).timeout(const Duration(seconds: 20));
   }

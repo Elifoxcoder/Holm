@@ -57,14 +57,17 @@ class TotpEntry {
     if (id == null || id.isEmpty) return null;
     final norm = TotpCode.normalizeSecret(secret);
     if (!deleted && norm.length < 8) return null;
+    final rawDigits = ((raw['Digits'] ?? raw['digits']) as num?)?.toInt() ?? 6;
+    final rawPeriod = ((raw['Period'] ?? raw['period']) as num?)?.toInt() ?? 30;
+    final rawAlgo = ((raw['Algorithm'] ?? raw['algorithm']) as String? ?? 'SHA1').toUpperCase();
     return TotpEntry(
       id: id,
       title: ((raw['Title'] ?? raw['title']) as String? ?? '').trim(),
       account: (raw['Account'] ?? raw['account']) as String?,
       secret: norm,
-      digits: ((raw['Digits'] ?? raw['digits']) as num?)?.toInt() ?? 6,
-      period: ((raw['Period'] ?? raw['period']) as num?)?.toInt() ?? 30,
-      algorithm: ((raw['Algorithm'] ?? raw['algorithm']) as String? ?? 'SHA1').toUpperCase(),
+      digits: (rawDigits == 6 || rawDigits == 7 || rawDigits == 8) ? rawDigits : 6,
+      period: (rawPeriod >= 5 && rawPeriod <= 300) ? rawPeriod : 30,
+      algorithm: (rawAlgo == 'SHA1' || rawAlgo == 'SHA256' || rawAlgo == 'SHA512') ? rawAlgo : 'SHA1',
       updatedAt: ((raw['UpdatedAt'] ?? raw['updatedAt']) as num?)?.toInt() ?? 0,
       deleted: deleted,
     );
@@ -102,6 +105,7 @@ class TotpCode {
       if (bits >= 8) {
         bits -= 8;
         if (idx < out.length) out[idx++] = (buffer >> bits) & 0xff;
+        buffer &= (1 << bits) - 1;
       }
     }
     return out;
@@ -118,6 +122,7 @@ class TotpCode {
         bits -= 5;
         sb.write(_alphabet[(buffer >> bits) & 31]);
       }
+      buffer &= (1 << bits) - 1;
     }
     if (bits > 0) sb.write(_alphabet[(buffer << (5 - bits)) & 31]);
     return sb.toString();
@@ -182,8 +187,10 @@ class TotpCode {
 /// Parses otpauth:// URIs, Google Authenticator otpauth-migration:// protobuf exports,
 /// Aegis / 2FAS JSON backups, newline-separated URIs, and plain Base32 secrets.
 class TotpParser {
+  static const _maxInput = 4000000;
+
   static List<TotpEntry> parseAny(String? input, {String? fallbackTitle}) {
-    if (input == null || input.trim().isEmpty) return [];
+    if (input == null || input.length > _maxInput || input.trim().isEmpty) return [];
     final trimmed = input.trim();
     final results = <TotpEntry>[];
 

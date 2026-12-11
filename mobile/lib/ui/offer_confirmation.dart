@@ -31,16 +31,25 @@ Future<bool> confirmOffer(BuildContext context, ShareOffer offer) async {
                 color: (offer.authenticated ? HolmColors.green : HolmColors.red).withValues(alpha: 0.12),
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: Text(
-                offer.authenticated
-                    ? 'Verified HolyNotch account device'
-                    : 'Unauthenticated nearby offer. The sender’s identity has not been verified; only accept from someone you trust on this network.',
-                style: TextStyle(
-                  color: offer.authenticated ? HolmColors.green : HolmColors.red,
-                  fontSize: 13,
-                  height: 1.3,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(
+                  offer.authenticated
+                      ? 'Verified HolyNotch account device'
+                      : 'Unauthenticated nearby offer. The sender’s identity has not been verified; only accept from someone you trust on this network.',
+                  style: TextStyle(
+                    color: offer.authenticated ? HolmColors.green : HolmColors.red,
+                    fontSize: 13,
+                    height: 1.3,
+                  ),
                 ),
-              ),
+                if (!offer.authenticated && offer.verificationCode != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Check code: ${offer.verificationCode}',
+                    style: const TextStyle(color: HolmColors.gold, fontSize: 13, fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ]),
             ),
             const SizedBox(height: 12),
             if (offer.isText)

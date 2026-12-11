@@ -60,6 +60,13 @@ void main() {
     expect(opened.$1.noteId, id);
     expect(Notes.replayId(sealed, opened.$1), 'note:$id');
 
+    // Desktop 2.9.0+ emits 12-byte (16-char) nonces in J; mobile must keep them instead of stripping to hash fallback.
+    final desktopNonce = base64Url(randomBytes(12));
+    final fromDesktop = Notes.seal(a, toB, 'chat', {'M': Notes.chatText('hi'), 'I': newGuidN(), 'J': desktopNonce});
+    final openedDesktop = Notes.open(b, fromDesktop)!;
+    expect(openedDesktop.$1.noteId, desktopNonce);
+    expect(Notes.replayId(fromDesktop, openedDesktop.$1), 'note:$desktopNonce');
+
     final legacy = Notes.seal(a, toB, 'chat', {'M': Notes.chatText('old'), 'I': newGuidN()}, withNoteId: false);
     final old = Notes.open(b, legacy)!;
     expect(old.$1.noteId, isNull);
@@ -158,6 +165,16 @@ void main() {
     expect(state.targets.single.authenticated, isTrue);
     state.setClipboardSync(true, SendTarget.nearby(peer));
     expect(state.clipboardSync, isFalse);
+  });
+
+  test('GIF links are restricted to trusted HTTPS CDN hosts (HOLM-SEC-008)', () {
+    expect(cleanGifUrl('https://static.klipy.com/ii/123/gif.gif'), 'https://static.klipy.com/ii/123/gif.gif');
+    expect(cleanGifUrl('https://media.giphy.com/media/abc/giphy.gif'), 'https://media.giphy.com/media/abc/giphy.gif');
+    expect(cleanGifUrl('https://media.tenor.com/xyz/tenor.gif'), 'https://media.tenor.com/xyz/tenor.gif');
+    expect(cleanGifUrl('http://media.giphy.com/media/abc/giphy.gif'), isNull);
+    expect(cleanGifUrl('https://evil.example/track.gif'), isNull);
+    expect(cleanGifUrl('https://media.giphy.com:8443/media/abc/giphy.gif'), isNull);
+    expect(cleanGifUrl('https://user@media.giphy.com/media/abc/giphy.gif'), isNull);
   });
 
   test('file sends refuse to start without the explicit name-and-size confirmation', () async {

@@ -24,6 +24,11 @@ SecureRandom _fortuna() => FortunaRandom()..seed(KeyParameter(randomBytes(32)));
 
 Uint8List sha256(List<int> data) => SHA256Digest().process(Uint8List.fromList(data));
 
+Uint8List hmacSha256(List<int> key, List<int> data) {
+  final mac = HMac(SHA256Digest(), 64)..init(KeyParameter(Uint8List.fromList(key)));
+  return mac.process(Uint8List.fromList(data));
+}
+
 Uint8List concat(List<List<int>> parts) {
   final b = BytesBuilder(copy: false);
   for (final p in parts) {

@@ -873,6 +873,10 @@ class AppState extends ChangeNotifier {
       } else {
         _status(waiting);
         channel = await NearbyService.connect(target.peer!);
+        if (channel.verificationCode case final code?) {
+          _status(TransferStatus(
+              'Waiting for $peerName', 'Check code $code · ${text ? 'waiting to copy' : 'waiting to accept $what'}'));
+        }
       }
       final accepted = await sendTransfer(channel, deviceName, items, text: text, progress: (v) {
         _status(TransferStatus('Sending to $peerName', what, progress: v));
@@ -954,7 +958,10 @@ class AppState extends ChangeNotifier {
         final ask = askOffer;
         if (ask == null || !foreground) {
           // The app isn't open: the notch asks, with the same authentication warning as the in-app dialog.
-          return NotchLink.ask(offer.sender, offerSummary(offer), offer.isText, authenticated: offer.authenticated);
+          final summary = !offer.authenticated && offer.verificationCode != null
+              ? 'Code ${offer.verificationCode} · ${offerSummary(offer)}'
+              : offerSummary(offer);
+          return NotchLink.ask(offer.sender, summary, offer.isText, authenticated: offer.authenticated);
         }
         return ask(offer).timeout(const Duration(seconds: 60), onTimeout: () => false);
       }, receivedFolder, progress: (offer, v) {
@@ -1227,7 +1234,7 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void _handleOwn(Note note, int age) {
+  void _handleOwn(Note note, int age, [int arrived = 0]) {
     final id = note.fields['D'];
     if (account == null || !OwnDevice.isId(id) || id == deviceId) return; // ours, back from the inbox
     final from = note.from.isEmpty ? 'HolyNotch' : note.from;
@@ -1275,8 +1282,15 @@ class AppState extends ChangeNotifier {
         final msgId = note.messageId;
         final text = note.text;
         if (peerKey != null && friendByKey(peerKey) != null && msgId != null && text != null) {
+          final sent = arrived > 0 && note.sent > arrived ? arrived : note.sent;
           _addMessage(peerKey,
-              ChatMessage(id: msgId, mine: true, text: text, sent: note.sent, state: ChatState.sent, gif: note.isGif ? text : null),
+              ChatMessage(
+                  id: msgId,
+                  mine: true,
+                  text: text,
+                  sent: sent,
+                  state: ChatState.sent,
+                  gif: note.isGif ? cleanGifUrl(text) : null),
               unreadToo: false);
         }
         return;
@@ -1470,8 +1484,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> sendGif(Friend f, String url) async {
-    final clean = url.trim();
-    if (!clean.startsWith('https://')) return;
+    final clean = cleanGifUrl(url);
+    if (clean == null) return;
     final message = ChatMessage(id: newGuidN(), mine: true, text: clean, gif: clean, sent: unixNow(), state: ChatState.sending);
     _addMessage(f.key, message, unreadToo: false);
     await _deliver(f, message);
@@ -1715,7 +1729,7 @@ class AppState extends ChangeNotifier {
   Future<void> _connect(Duration backoff) async {
     if (!_following) return;
     try {
-      final ws = await Inbox.follow(me.topic, _since);
+      final ws = await Inbox.follow(me.topic, _since, readToken: me.relayReadToken);
       _ws = ws;
       inboxError = null;
       notifyListeners();
@@ -1777,7 +1791,7 @@ class AppState extends ChangeNotifier {
 
   void _handleNote(Note note, String sender, int age, int now, [int arrived = 0]) {
     if (sender == me.publicKey) {
-      if (isFreshOwnDeviceNote(note, now, arrived: arrived)) _handleOwn(note, age); // sealed by our own identity: another account device
+      if (isFreshOwnDeviceNote(note, now, arrived: arrived)) _handleOwn(note, age, arrived); // sealed by our own identity: another account device
       return;
     }
     final friend = friendByKey(sender);
@@ -1791,8 +1805,15 @@ class AppState extends ChangeNotifier {
         final id = note.messageId;
         if (text == null || id == null) return;
         sawOnline();
+        final sent = arrived > 0 && note.sent > arrived ? arrived : note.sent;
         _addMessage(friend.key,
-            ChatMessage(id: id, mine: false, text: text, sent: note.sent, state: ChatState.received, gif: note.isGif ? text : null),
+            ChatMessage(
+                id: id,
+                mine: false,
+                text: text,
+                sent: sent,
+                state: ChatState.received,
+                gif: note.isGif ? cleanGifUrl(text) : null),
             unreadToo: true);
       case 'chat-edit' when friend != null:
         final text = note.text;

@@ -32,10 +32,12 @@ class ShareOffer {
   final List<ShareFile> files;
   final bool isText;
   /// True only for an offer that arrived through a note sealed by our own account identity. Nearby ECDH encrypts the
-  /// connection but has no account authentication or SAS, so those offers are always false.
+  /// connection but has no account authentication; [verificationCode] gives the 6-digit LAN SAS to verify out-of-band.
   final bool authenticated;
   final String? senderDeviceId;
-  const ShareOffer(this.sender, this.files, this.isText, {this.authenticated = false, this.senderDeviceId});
+  final String? verificationCode;
+  const ShareOffer(this.sender, this.files, this.isText,
+      {this.authenticated = false, this.senderDeviceId, this.verificationCode});
   int get totalBytes => files.fold(0, (s, f) => s + f.size);
 }
 
@@ -181,7 +183,7 @@ Future<bool> sendTransfer(SecureChannel channel, String sender, List<Outgoing> i
   return true;
 }
 
-ShareOffer _parseOffer(List<int> json) {
+ShareOffer _parseOffer(List<int> json, {String? verificationCode}) {
   final Object? dto;
   try {
     dto = jsonDecode(utf8.decode(json));
@@ -202,7 +204,7 @@ ShareOffer _parseOffer(List<int> json) {
   }
   final sender = _trim(dto['Sender'] as String?, 64);
   final text = dto['Text'] == true && files.length == 1 && total <= maxTextBytes;
-  return ShareOffer(sender.isEmpty ? 'Someone' : sender, files, text);
+  return ShareOffer(sender.isEmpty ? 'Someone' : sender, files, text, verificationCode: verificationCode);
 }
 
 /// What arrived: the saved paths, or the text of a beamed text.
@@ -224,7 +226,7 @@ Future<Received?> receiveTransfer(SecureChannel channel, Future<bool> Function(S
   Future<Uint8List> frame() => channel.receive().timeout(idleTimeout);
   final first = await channel.receive().timeout(offerTimeout);
   if (first.length < 2 || first[0] != _offer) throw const FormatException('Expected an offer.');
-  final offer = _parseOffer(first.sublist(1));
+  final offer = _parseOffer(first.sublist(1), verificationCode: channel.verificationCode);
 
   final bool accept;
   try {

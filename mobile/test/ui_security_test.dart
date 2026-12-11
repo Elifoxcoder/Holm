@@ -25,13 +25,14 @@ Future<BuildContext> prompt(WidgetTester tester, Future<bool> Function(BuildCont
 }
 
 void main() {
-  testWidgets('nearby offers say unauthenticated and show every file name and size', (tester) async {
+  testWidgets('nearby offers say unauthenticated, show SAS code, and show every file name and size', (tester) async {
     bool? result;
     await prompt(tester, (context) => confirmOffer(context, ShareOffer('Laptop', [
       const ShareFile('report.pdf', 1234),
       const ShareFile('photo.jpg', 5678),
-    ], false)), (value) => result = value);
+    ], false, verificationCode: '123456')), (value) => result = value);
     expect(find.textContaining('Unauthenticated nearby offer'), findsOneWidget);
+    expect(find.text('Check code: 123456'), findsOneWidget);
     expect(find.text('report.pdf'), findsOneWidget);
     expect(find.text('photo.jpg'), findsOneWidget);
     expect(find.textContaining('1.2 KB'), findsOneWidget);

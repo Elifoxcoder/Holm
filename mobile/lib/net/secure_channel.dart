@@ -47,6 +47,7 @@ class SecureChannel {
   final Future<void> Function(Uint8List frame) _writeFrame;
   final void Function() _destroyTransport;
   final String _remoteAddr;
+  final String? verificationCode;
   final ByteReader _reader;
   final Uint8List _key;
   final int _sendDirection, _receiveDirection;
@@ -54,7 +55,10 @@ class SecureChannel {
   Future<void> _writes = Future.value();
 
   SecureChannel._(this.socket, this._reader, this._key, bool initiator,
-      {Future<void> Function(Uint8List)? writeFrame, void Function()? destroyTransport, String? remoteAddr})
+      {Future<void> Function(Uint8List)? writeFrame,
+      void Function()? destroyTransport,
+      String? remoteAddr,
+      this.verificationCode})
       : _sendDirection = initiator ? 1 : 2,
         _receiveDirection = initiator ? 2 : 1,
         _remoteAddr = remoteAddr ?? socket?.remoteAddress.address ?? 'relay',
@@ -99,11 +103,14 @@ class SecureChannel {
   /// Agrees on a key over an accepted or connected socket.
   static Future<SecureChannel> open(Socket socket, {required bool initiator}) async {
     final reader = ByteReader(socket);
-    final key = await agreeKey(socket, reader, initiator);
-    return SecureChannel._(socket, reader, key, initiator);
+    final (key, sas) = await agreeKeyWithSas(socket, reader, initiator);
+    return SecureChannel._(socket, reader, key, initiator, verificationCode: sas);
   }
 
-  static Future<Uint8List> agreeKey(Socket socket, ByteReader reader, bool initiator) async {
+  static Future<Uint8List> agreeKey(Socket socket, ByteReader reader, bool initiator) async =>
+      (await agreeKeyWithSas(socket, reader, initiator)).$1;
+
+  static Future<(Uint8List, String)> agreeKeyWithSas(Socket socket, ByteReader reader, bool initiator) async {
     final ecdh = EcKey.generate();
     final mine = ecdh.spki();
     socket.add([mine.length >> 8, mine.length & 0xff]);
@@ -117,7 +124,15 @@ class SecureChannel {
     final other = parseSpki(theirs);
 
     final transcript = sha256(initiator ? concat([mine, theirs]) : concat([theirs, mine]));
-    return ecdh.deriveKeyFromHash(other, ascii.encode('WinNotch LAN v1'), transcript);
+    final key = ecdh.deriveKeyFromHash(other, ascii.encode('WinNotch LAN v1'), transcript);
+    return (key, computeSas(transcript));
+  }
+
+  /// 6-digit Short Authentication String matching NearbyService.ComputeSas on the desktop.
+  static String computeSas(Uint8List transcript) {
+    final hash = sha256(concat([transcript, ascii.encode('Holm LAN SAS v1')]));
+    final code = ByteData.sublistView(hash).getUint32(0) % 1000000;
+    return code.toString().padLeft(6, '0');
   }
 
   static Uint8List _nonce(int direction, int counter) {

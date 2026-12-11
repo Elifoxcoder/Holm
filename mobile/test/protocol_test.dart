@@ -59,6 +59,11 @@ void main() {
     final back = Identity.fromJson(jsonDecode(jsonEncode(me.toJson())) as Map<String, dynamic>);
     expect(back.publicKey, me.publicKey);
     expect(back.friendCode, me.friendCode);
+    expect(Identity.inboxFor('o' * 43), 'wnf-zhz2d6o4y72a2pia7ohfmpfsrb'); // matches FriendIdentity.InboxFor & relay/src/notes.js
+    expect(Identity.inboxFor(me.relayReadToken), me.topic);
+    final legacy = Identity('Legacy', 'wnf-wyofza32dzlahfjbg2ddtsnm5w', me.key);
+    expect(Identity.inboxFor(legacy.relayReadToken), isNot(legacy.topic));
+    expect(legacy.relayReadToken.length, 43);
   });
 
   test('long messages are split under the note size', () {
@@ -88,11 +93,15 @@ void main() {
     final events = StreamIterator(results.stream);
 
     final file = File('${dir.path}/source.bin')..writeAsBytesSync(List.generate(200000, (i) => i & 0xff));
+    String? receiverSas;
     var ch = await SecureChannel.connect(InternetAddress.loopbackIPv4, server.port);
+    expect(ch.verificationCode, matches(RegExp(r'^\d{6}$')));
     expect(await sendTransfer(ch, 'Phone', [Outgoing.file(file.path)]), isTrue);
     await ch.close();
     expect(await events.moveNext(), isTrue);
     final got = events.current!;
+    receiverSas = got.offer.verificationCode;
+    expect(receiverSas, ch.verificationCode);
     expect(got.offer.sender, 'Phone');
     expect(File(got.paths.single).readAsBytesSync(), file.readAsBytesSync());
 
