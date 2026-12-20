@@ -106,9 +106,9 @@ public sealed class LyricsServiceTests
         Assert.Equal(TimeSpan.FromMilliseconds(28960), parsed.Lines[0].End);
         Assert.NotNull(parsed.Lines[0].Syllables);
         Assert.Equal(4, parsed.Lines[0].Syllables!.Count);
-        Assert.Equal("I ", parsed.Lines[0].Syllables[0].Text);
-        Assert.Equal("e", parsed.Lines[0].Syllables[2].Text);
-        Assert.Equal("nough", parsed.Lines[0].Syllables[3].Text);
+        Assert.Equal("I ", parsed.Lines[0].Syllables![0].Text);
+        Assert.Equal("e", parsed.Lines[0].Syllables![2].Text);
+        Assert.Equal("nough", parsed.Lines[0].Syllables![3].Text);
     }
 
     [Fact]

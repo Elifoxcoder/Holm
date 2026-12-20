@@ -50,6 +50,7 @@ internal sealed class UpdateService : IDisposable
 
     public async Task<UpdateRelease?> CheckAsync(Version currentVersion, CancellationToken ct = default)
     {
+        bool serverFailed = false;
         try
         {
             var serverRelease = await CheckServerAsync(currentVersion, ct).ConfigureAwait(false);
@@ -59,10 +60,15 @@ internal sealed class UpdateService : IDisposable
                                    || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
             // The own server is down or broken: GitHub's releases, as before.
+            serverFailed = true;
             Diag.Log("Updates: HolyNotch's update server failed (" + ex.Message + "), asking GitHub");
         }
 
         // Also check GitHub when the own server returned no newer version (e.g. a lagging latest.json).
+        // Propagate GitHub errors when the own server itself failed (so redirect/security checks fail closed).
+        if (serverFailed)
+            return await CheckGitHubAsync(currentVersion, ct).ConfigureAwait(false);
+
         try
         {
             return await CheckGitHubAsync(currentVersion, ct).ConfigureAwait(false);
