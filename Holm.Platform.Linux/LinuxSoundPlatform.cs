@@ -58,6 +58,14 @@ public sealed class LinuxSoundPlatform : ISoundPlatform
         return memory.ToArray();
     }
 
+    internal static string CreateWav(byte[] wav)
+    {
+        string dir = WinNotch.SecurityGuards.GetPrivateTempDirectory("Sound");
+        using var stream = WinNotch.SecurityGuards.CreatePrivateTempFile(dir, ".wav", out string created, prefix: "sound-");
+        stream.Write(wav, 0, wav.Length);
+        return created;
+    }
+
     public void PlayWav(byte[] wav)
     {
         try
@@ -70,13 +78,7 @@ public sealed class LinuxSoundPlatform : ISoundPlatform
                 if (!ReferenceEquals(wav, _wavFor) || _wavFile == null || !LinuxFileChecks.IsRegularFile(_wavFile, 16 * 1024 * 1024))
                 {
                     oldFile = _wavFile;
-                    string dir = WinNotch.SecurityGuards.GetPrivateTempDirectory("Sound");
-                    string created;
-                    using (var stream = WinNotch.SecurityGuards.CreatePrivateTempFile(dir, ".wav", out created, prefix: "sound-"))
-                    {
-                        stream.Write(wav, 0, wav.Length);
-                    }
-                    _wavFile = created;
+                    _wavFile = CreateWav(wav);
                     _wavFor = wav;
                     if (!_exitHooked)
                     {
