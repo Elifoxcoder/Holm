@@ -262,6 +262,13 @@ internal sealed class AppSettings
     public long? FriendsSince { get; set; }
     /// <summary>Our inbox moved to Holm's relay: our friend code names it and friends were told (FriendsService.MoveToRelay).</summary>
     public bool FriendsRelay { get; set; }
+    /// <summary>
+    /// Opt-in compatibility for legacy pre-1.18 friends on unauthenticated ntfy.sh. Off by default once on Holm's
+    /// relay so attackers cannot bypass relay rate limits/traps or harvest metadata via public ntfy topics.
+    /// </summary>
+    public bool AllowLegacyNtfy { get; set; }
+    /// <summary>Canonical P-256 public keys of peers blocked locally; all notes from them are dropped immediately.</summary>
+    public List<string> BlockedKeys { get; set; } = new();
     /// <summary>Server time of the last note in our inbox on the relay, to catch up from after a restart.</summary>
     public long? FriendsRelaySince { get; set; }
     /// <summary>The relay our friends were last told about (HolyNotch's server since 2.4.0); null: Holm's relay, if any.</summary>
@@ -430,8 +437,9 @@ internal static class Autostart
 internal static class Diag
 {
     public static bool Enabled;
-    /// <summary>Holm's data: settings, account, chats. The tests point it at a folder of their own (Holm.Tests/TestSetup.cs).</summary>
-    public static string Folder { get; internal set; } = DevFolder ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Holm");
+    /// <summary>Holm's data: settings, account, chats. The tests point it at a folder of their own (Holm.Tests/TestSetup.cs).
+    /// Create: without it .NET answers "" when ~/.config doesn't exist yet (a fresh Linux account), and Holm quit without a word.</summary>
+    public static string Folder { get; internal set; } = DevFolder ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.Create), "Holm");
 
     /// <summary>Dev and bench builds only: HOLM_DATA=folder runs Holm on test data beside your own Holm (measurements, snapshots).</summary>
     public static string? DevFolder =>

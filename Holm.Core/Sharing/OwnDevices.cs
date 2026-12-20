@@ -96,6 +96,7 @@ public sealed class OwnDevices
     /// is open; a PC answers whenever another device asks.
     /// </summary>
     public static readonly TimeSpan Fresh = TimeSpan.FromMinutes(30);
+    public const int MaxDevices = 32;
 
     readonly Dictionary<string, OwnDevice> _seen = new(StringComparer.Ordinal);
 
@@ -105,6 +106,10 @@ public sealed class OwnDevices
         if (!OwnDevice.IsId(id)) return false;
         string clean = new string(name.Where(c => !char.IsControl(c)).Take(OwnDevice.MaxName).ToArray()).Trim();
         if (clean.Length == 0) clean = "Holm";
+        // Prune stale devices first so the dictionary stays bounded even under spam.
+        var expired = _seen.Values.Where(d => now - d.Seen >= Fresh).Select(d => d.Id).ToList();
+        foreach (var old in expired) _seen.Remove(old);
+
         bool wasPhone = _seen.TryGetValue(id, out var before) && before.IsPhone;
         bool phone = isPhone || wasPhone;
         bool shown = before != null && before.Name == clean && before.IsPhone == phone && now - before.Seen < Fresh;
@@ -113,6 +118,11 @@ public sealed class OwnDevices
         var stale = _seen.Values.Where(d => d.Id != id && string.Equals(d.Name, clean, StringComparison.OrdinalIgnoreCase))
                                 .Select(d => d.Id).ToList();
         foreach (var old in stale) _seen.Remove(old);
+        if (!_seen.ContainsKey(id) && _seen.Count >= MaxDevices)
+        {
+            var oldest = _seen.Values.OrderBy(d => d.Seen).First().Id;
+            _seen.Remove(oldest);
+        }
         _seen[id] = new OwnDevice(id, clean, now, phone);
         return !shown || stale.Count > 0;
     }

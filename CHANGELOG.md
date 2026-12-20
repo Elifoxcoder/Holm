@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.10.1 – 2026-12-20
+
+### Added
+
+- **Upstream Holm 2.9.2–2.10.1 merge (Skomer):** integrated upstream Holm 2.6.0–2.10.1 features while keeping HolyNotch server infrastructure (`holynotch.62-83-85-236.sslip.io`), Android companion (`mobile/`), KLIPY GIFs, Extranet, Ämtli, and `HN-XXXX-XXXX` invite codes.
+- **Cursor usage & GitHub Copilot quotas (Holm 2.10.0):** Cursor's included usage (Auto and Composer, API models) with reset date, and GitHub Copilot premium/free quotas appear in the AI page and closed-notch rings.
+- **Linux: volume/media keys & approximate weather location:** *Replaces the system volume and media pop-ups* works on X11 as well, and GeoClue city-level weather location works automatically.
+
+### Security
+
+- **Relay, P2P sharing, PeerGuard, client & website hardening (Holm 2.9.2):** PeerGuard per-peer/stranger rate limits, offer spacing, escalating auto-quarantine, persistent blocked keys, safety-number pinning, name-collision checks, canonical P-256 key validation, strict HTTPS:443 inbox checks, `SecureChannel` fail-closed/counter caps, Beam magic-byte/symlink inspection, updater/launcher hardening, Firebase rules, and relay Sentinel/Watch session security.
+
+### Fixed
+
+- **Linux: starts on a fresh account** when `~/.config` does not exist yet.
+
+## 2.10.0 – 2026-12-15
+
+### Added
+
+- **Cursor usage in the AI page and rings.** Holm reads Cursor's included usage (Auto and Composer, API models) and the reset date, the numbers Cursor's dashboard shows, with the sign-in Cursor keeps on this PC. Newer Cursor versions encrypt that sign-in; Holm opens it for the same user only (Windows DPAPI, Linux's basic safe storage). It is only sent to Cursor, at most every five minutes, and an expired one is never sent. Cursor gets its own mark and can take a ring in the closed notch after Claude and Codex.
+- **GitHub Copilot quotas.** Premium requests (or chat and code completions on the free plan) and their monthly reset appear under GitHub Copilot when a Copilot editor plugin is signed in on this PC.
+
+## 2.9.2 – 2026-12-12
+
+### Security
+
+- **Relay, Sentinel and Watch hardening.** The relay normalizes IPv6 `/64` addresses and bounds rate, topic and seen-client caches with LRU eviction. Sentinel reserves high-severity ledger capacity, clusters non-Holm TLS fingerprints, separates decoys strictly onto `TTC_KEY`, routes hard traps through shadow responses, and runs paginated chain verification in Watch. Inboxes enforce v2 ownership reclaim, per-sender ring-buffer fairness, flood detection, and distinct unbound vs bad-token checks; Watch uses session tokens with canonical constant-time HMAC checks and single-use WebSocket tickets; and `/.well-known/security.txt` is now served.
+- **P2P sharing, PeerGuard, crypto, streams and LAN.** Added PeerGuard per-peer and stranger rate limits, offer spacing, decline backoff, escalating auto-quarantine and persistent blocked keys with chat blocking, safety-number pinning and name-collision warnings. Isolated unauthenticated transport deduplication from persistent replay history with per-sender fairness and debounced saves, disabled legacy unauthenticated ntfy fallback by default, canonicalized P-256 keys, restricted inbox servers to trusted HTTPS on port 443, made `SecureChannel` fail closed with counter caps, added `RelayLink` public-IP checks, bounded stream and call frame decoding, added magic-byte and symlink inspection to Beam, and hardened nearby, phone-share, file-transfer, folder-pack, group-chat and own-device handling.
+- **Client, platform, updater, media and account hardening.** Hardened OS shell, URI and AppId launching across Windows and Linux, expanded dangerous received-file checks (42 extensions plus extensionless, symlink and magic-byte inspection), moved temp files into private directories and bounded badge and logo caches. The updater and Handy bridge enforce manual HTTPS:443 GitHub redirect validation, Authenticode signature verification, link re-checks and PowerShell TOCTOU guards. Firebase document paths reject percent-encoded traversal, profile pictures enforce JPEG/WebP dimension caps, `FriendsSync` validates topics and canonical P-256 keys, and GIF/Focumon decoders, Linux platform helpers, design imports and Settings lock backoff are hardened.
+- **Firebase and website hardening.** Tightened Firestore security rules on `users/{uid}` and sync sections with exact per-section size caps, strict single-field base64url ciphertext validation, no collection listing and vault overwrite protection. Hardened `holmnotch.ch` security headers (HSTS, `Permissions-Policy`, COOP, CORP, `object-src 'none'`, `upgrade-insecure-requests`), replaced `innerHTML` release rendering with pure DOM construction, locked down official release URLs and pagination, and hardened the website dev server and build scripts against path and symlink traversal.
+
 ## 2.9.1 – 2026-12-11
 
 ### Added
