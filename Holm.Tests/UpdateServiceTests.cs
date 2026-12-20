@@ -30,7 +30,11 @@ public class UpdateServiceTests
     {
         string win = UpdateService.AssetName(version, linux: false);
         string lin = UpdateService.AssetName(version, linux: true);
-        return $$"""{"version":"{{version}}","file":"{{win}}","size":1234,"sha256":"{{Sha}}","linux":{"file":"{{lin}}","size":1234,"sha256":"{{Sha}}"}}""";
+        return $$"""
+            {"version":"{{version}}","file":"{{win}}","size":1234,"sha256":"{{Sha}}",
+             "linux":{"file":"{{lin}}","size":1234,"sha256":"{{Sha}}"}
+            }
+            """;
     }
 
     static string GitHubRelease(string tag)
