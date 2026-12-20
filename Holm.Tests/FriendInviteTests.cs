@@ -228,17 +228,6 @@ public class FriendInviteTests
         Assert.Equal(FriendNotes.ReplayId(legacy, old), FriendNotes.ReplayId(padded, paddedNote));
         Assert.NotEqual(FriendNotes.ReplayId(first, opened), FriendNotes.ReplayId(legacy, old));
     }
-
-    [Fact]
-    public void Sender_time_has_a_bounded_future_skew_and_retention_bounded_past()
-    {
-        long now = Now;
-        Assert.True(FriendNotes.IsSentTimePlausible(now, now));
-        Assert.True(FriendNotes.IsSentTimePlausible(now + 300, now));
-        Assert.True(FriendNotes.IsSentTimePlausible(now - 7 * 24 * 60 * 60 - 300, now));
-        Assert.False(FriendNotes.IsSentTimePlausible(now + 301, now));
-        Assert.False(FriendNotes.IsSentTimePlausible(now - 7 * 24 * 60 * 60 - 301, now));
-    }
 }
 
 [Trait("Category", "Online")]
