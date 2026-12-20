@@ -116,40 +116,6 @@ public class FriendInviteTests
     }
 
     [Fact]
-    public void New_notes_have_authenticated_ids_and_old_notes_use_a_stable_sealed_hash()
-    {
-        using var noah = FriendIdentity.Create("Noah", null);
-        using var lena = FriendIdentity.Create("Lena", null);
-        var note = new FriendNote(FriendNoteKind.Chat, "Noah", Now, Text: "hi", MessageId: Guid.NewGuid().ToString("N"),
-                                  NoteId: FriendNotes.NewNoteId());
-        string first = FriendNotes.Seal(noah, lena.AsFriend(), note);
-        string again = FriendNotes.Seal(noah, lena.AsFriend(), note);
-        var opened = FriendNotes.Open(lena, first, out _)!;
-        var repeated = FriendNotes.Open(lena, again, out _)!;
-
-        Assert.StartsWith("wnf1 ", first);
-        Assert.Equal(note.NoteId, opened.NoteId);
-        Assert.Equal(opened.NoteId, repeated.NoteId);
-        Assert.Equal(FriendNotes.ReplayId(first, opened), FriendNotes.ReplayId(again, repeated));
-        Assert.NotEqual(FriendNotes.NewNoteId(), FriendNotes.NewNoteId());
-
-        string legacy = FriendNotes.SealWithoutNoteId(noah, lena.AsFriend(), note);
-        var old = FriendNotes.Open(lena, legacy, out _)!;
-        Assert.Null(old.NoteId);
-        Assert.StartsWith("hash:", FriendNotes.ReplayId(legacy, old));
-        Assert.Equal(FriendNotes.ReplayId(legacy, old), FriendNotes.ReplayId(legacy, old));
-        string[] outer = legacy.Split(' ');
-        string paddedKey = outer[1] + new string('=', (4 - outer[1].Length % 4) % 4);
-        Assert.Equal(FriendIdentity.FromBase64Url(outer[1]), FriendIdentity.FromBase64Url(paddedKey));
-        using (var imported = FriendIdentity.ImportP256PublicKey(paddedKey)) Assert.Equal(256, imported.KeySize);
-        string padded = outer[0] + " " + paddedKey + " " + outer[2];
-        Assert.NotEqual(legacy, padded);
-        var paddedNote = FriendNotes.Open(lena, padded, out _)!;
-        Assert.Equal(FriendNotes.ReplayId(legacy, old), FriendNotes.ReplayId(padded, paddedNote));
-        Assert.NotEqual(FriendNotes.ReplayId(first, opened), FriendNotes.ReplayId(legacy, old));
-    }
-
-    [Fact]
     public void Sender_time_has_a_bounded_future_skew_and_retention_bounded_past()
     {
         long now = Now;
@@ -222,6 +188,7 @@ public class FriendInviteTests
         string[] outer = legacy.Split(' ');
         string paddedKey = outer[1] + new string('=', (4 - outer[1].Length % 4) % 4);
         Assert.Equal(FriendIdentity.FromBase64Url(outer[1]), FriendIdentity.FromBase64Url(paddedKey));
+        using (var imported = FriendIdentity.ImportP256PublicKey(paddedKey)) Assert.Equal(256, imported.KeySize);
         string padded = outer[0] + " " + paddedKey + " " + outer[2];
         Assert.NotEqual(legacy, padded);
         var paddedNote = FriendNotes.Open(lena, padded, out _)!;

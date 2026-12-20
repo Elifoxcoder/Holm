@@ -9,7 +9,7 @@ namespace WinNotch.Tests;
 public class OwnDevicesTests
 {
     static readonly DateTime T0 = new(2026, 11, 24, 12, 0, 0, DateTimeKind.Utc);
-    static readonly string Pc = OwnDevice.NewId(), Laptop = OwnDevice.NewId();
+    static readonly string Pc = OwnDevice.NewId(), Laptop = OwnDevice.NewId(), Phone = OwnDevice.NewId();
 
     [Fact]
     public void A_login_code_from_the_phone_is_digits_only()

@@ -68,7 +68,7 @@ public class NearbyServiceTests
         string path = source.File("Holiday.zip", content);
         var (a, b) = Pair("Noah", "Lena");
         var received = new TaskCompletionSource<IReadOnlyList<string>?>();
-        b.Incoming = async (channel, from, ct) =>
+        b.Incoming = async (channel, from) =>
         {
             try { received.TrySetResult(await FileTransfer.ReceiveAsync(channel, _ => Task.FromResult(true), downloads.Path, null, Net.Timeout())); }
             catch (Exception ex) { received.TrySetException(ex); }
@@ -96,7 +96,7 @@ public class NearbyServiceTests
         var (a, b) = Pair("Noah", "Lena");
         var firstArrived = new TaskCompletionSource();
         var release = new TaskCompletionSource();
-        b.Incoming = async (channel, from, ct) => { firstArrived.TrySetResult(); await release.Task; };
+        b.Incoming = async (channel, from) => { firstArrived.TrySetResult(); await release.Task; };
 
         using (a)
         using (b)
@@ -164,7 +164,7 @@ public class NearbyServiceTests
         string path = source.File("hello.txt", "hello"u8.ToArray());
         var (a, b) = Pair("Noah", "Lena", TimeSpan.FromSeconds(30));
         var received = new TaskCompletionSource<IReadOnlyList<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        b.Incoming = async (channel, from, _) =>
+        b.Incoming = async (channel, from) =>
         {
             try { received.TrySetResult(await FileTransfer.ReceiveAsync(channel, _ => Task.FromResult(true), downloads.Path, null, Net.Timeout())); }
             catch (Exception ex) { received.TrySetException(ex); }
@@ -204,7 +204,7 @@ public class NearbyServiceTests
     public async Task Silent_handshakes_time_out_and_return_their_permits()
     {
         var (a, b) = Pair("Noah", "Lena", TimeSpan.FromMilliseconds(500));
-        b.Incoming = (_, _, _) => Task.CompletedTask;
+        b.Incoming = (_, _) => Task.CompletedTask;
         using (a)
         using (b)
         {
@@ -251,10 +251,10 @@ public class NearbyServiceTests
         var (a, b) = Pair("Noah", "Lena", TimeSpan.FromMilliseconds(300));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var received = new TaskCompletionSource<IReadOnlyList<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        b.Incoming = async (channel, from, ct) =>
+        b.Incoming = async (channel, from) =>
         {
             entered.TrySetResult();
-            try { received.TrySetResult(await FileTransfer.ReceiveAsync(channel, _ => Task.FromResult(true), downloads.Path, null, ct)); }
+            try { received.TrySetResult(await FileTransfer.ReceiveAsync(channel, _ => Task.FromResult(true), downloads.Path, null, Net.Timeout())); }
             catch (Exception ex) { received.TrySetException(ex); }
         };
 
