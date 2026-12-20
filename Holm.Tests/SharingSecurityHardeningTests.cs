@@ -20,6 +20,7 @@ namespace WinNotch.Tests;
 /// <summary>
 /// Unit and integration tests for patch 2.9.2 P2P, Sharing, Crypto, Chat, Stream, Call, and LAN security hardening.
 /// </summary>
+[Collection("Inbox servers")]
 public sealed class SharingSecurityHardeningTests
 {
     // ───────────── PeerGuard rate limits, global stranger cap, auto-quarantine, offer cooldown ─────────────
@@ -147,8 +148,9 @@ public sealed class SharingSecurityHardeningTests
         Assert.False(SharingGuards.IsSafeInboxServerUri("https://relay.holmnotch.ch/admin", allowLoopbackWhenTesting: false));
         Assert.False(SharingGuards.IsSafeInboxServerUri("https://relay.holmnotch.ch/foo/bar", allowLoopbackWhenTesting: false));
 
-        // Allowlist: relay always trusted, ntfy only when opted in, arbitrary third-party blocked unless configured.
-        Assert.True(SharingGuards.IsTrustedInboxServer("https://relay.holmnotch.ch", null, allowLegacyNtfy: false));
+        // Allowlist: HolyNotch's relay always trusted, upstream Holm relay and arbitrary third-party blocked unless configured, ntfy only when opted in.
+        Assert.True(SharingGuards.IsTrustedInboxServer(FriendIdentity.RelayServer, null, allowLegacyNtfy: false));
+        Assert.False(SharingGuards.IsTrustedInboxServer("https://relay.holmnotch.ch", null, allowLegacyNtfy: false));
         Assert.False(SharingGuards.IsTrustedInboxServer("https://ntfy.sh", null, allowLegacyNtfy: false));
         Assert.True(SharingGuards.IsTrustedInboxServer("https://ntfy.sh", null, allowLegacyNtfy: true));
         Assert.False(SharingGuards.IsTrustedInboxServer("https://evil.example", null, allowLegacyNtfy: false));

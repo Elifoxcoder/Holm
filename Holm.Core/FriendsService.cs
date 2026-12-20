@@ -1749,8 +1749,7 @@ internal sealed partial class FriendsService : IDisposable
                         ? _settings.FriendInvites.FirstOrDefault(i => !i.Revoked
                             && SharingGuards.FixedTimeEquals(i.Proof, proof)
                             && arrival > 0 && arrival <= i.Expires + InviteArrivalGrace
-                            && note.Sent <= i.Expires + InviteArrivalGrace
-                            && Math.Abs(note.Sent - arrival) <= 600)
+                            && note.Sent <= i.Expires + InviteArrivalGrace)
                         : null;
                     if (note.Invite != null && matched == null && !_proofAttempts.Allow(sender, now))
                     {

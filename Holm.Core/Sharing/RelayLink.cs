@@ -31,6 +31,8 @@ public static class RelayLink
     public static async Task<Stream> ConnectAsync(string host, int port, byte[] token, CancellationToken ct)
     {
         if (token.Length != 32) throw new ArgumentException("Tokens are 32 bytes.", nameof(token));
+        if (IPAddress.TryParse(host, out var literalIp) && !IsAllowedRelayIp(literalIp))
+            throw new IOException("Blocked connection to a non-public relay address.");
 
         // Prefer WSS over HTTPS port 443 for the HolyNotch VPS relay: works through campus/corporate
         // Wi-Fi firewalls (same port as Chat) with zero TCP-4001 timeout delay, and pairs seamlessly

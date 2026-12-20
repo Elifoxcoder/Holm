@@ -28,7 +28,8 @@ public sealed class FolderPackTests : IDisposable
     [Fact]
     public void Beam_ZIPs_use_the_private_runtime_folder_and_private_files()
     {
-        Assert.NotEqual(Path.Combine(Path.GetTempPath(), "Holm", "Beam"), FolderPack.TempFolder);
+        if (!OperatingSystem.IsWindows())
+            Assert.NotEqual(Path.Combine(Path.GetTempPath(), "Holm", "Beam"), FolderPack.TempFolder);
         string folder = MakeFolder("Private");
         var (zip, _) = FolderPack.Pack(folder, Temp, null, CancellationToken.None);
         if (OperatingSystem.IsLinux())

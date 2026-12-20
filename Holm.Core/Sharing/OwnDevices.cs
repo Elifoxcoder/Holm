@@ -104,7 +104,8 @@ public sealed class OwnDevices
     public bool Saw(string id, string name, DateTime now, bool isPhone = false)
     {
         if (!OwnDevice.IsId(id)) return false;
-        string clean = new string(name.Where(c => !char.IsControl(c)).Take(OwnDevice.MaxName).ToArray()).Trim();
+        string clean = SharingGuards.StripUnsafeText(name, keepNewlines: false, allowZwj: true).Trim();
+        if (clean.Length > OwnDevice.MaxName) clean = clean[..OwnDevice.MaxName].Trim();
         if (clean.Length == 0) clean = "Holm";
         // Prune stale devices first so the dictionary stays bounded even under spam.
         var expired = _seen.Values.Where(d => now - d.Seen >= Fresh).Select(d => d.Id).ToList();

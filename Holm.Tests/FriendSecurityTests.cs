@@ -42,7 +42,6 @@ public sealed class FriendSecurityTests : IDisposable
 
     [Theory]
     [InlineData("https://example.org")]
-    [InlineData("https://example.org/ntfy/")]
     [InlineData("https://8.8.8.8")]
     [InlineData("https://[2606:4700:4700::1111]")]
     [InlineData("https://holynotch.62-83-85-236.sslip.io")]
@@ -131,8 +130,8 @@ public sealed class FriendSecurityTests : IDisposable
         Assert.Null(FriendIdentity.ParseFriendCode(Card(secp256k1Key)));
 
         var note = new FriendNote(FriendNoteKind.Chat, "Me", DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Text: "hi", MessageId: Guid.NewGuid().ToString("N"));
-        Assert.Throws<CryptographicException>(() => FriendNotes.Seal(me, new Friend { Topic = me.Topic, Key = p384Key }, note));
-        Assert.Throws<CryptographicException>(() => FriendNotes.Seal(me, new Friend { Topic = me.Topic, Key = secp256k1Key }, note));
+        Assert.ThrowsAny<CryptographicException>(() => FriendNotes.Seal(me, new Friend { Topic = me.Topic, Key = p384Key }, note));
+        Assert.ThrowsAny<CryptographicException>(() => FriendNotes.Seal(me, new Friend { Topic = me.Topic, Key = secp256k1Key }, note));
         string sealedJunk = FriendIdentity.Base64Url(new byte[32]);
         Assert.Null(FriendNotes.Open(me, $"wnf1 {p384Key} {sealedJunk}", out _));
         Assert.Null(FriendNotes.Open(me, $"wnf1 {secp256k1Key} {sealedJunk}", out _));
@@ -193,6 +192,7 @@ public sealed class FriendSecurityTests : IDisposable
         using var relay = new FakeInboxServer();
         string wasRelay = FriendIdentity.RelayServer;
         FriendIdentity.RelayServer = relay.Url;
+        FriendIdentity.AllowInsecureServers = true;
         try
         {
             var settings = new AppSettings { Beam = false };

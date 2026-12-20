@@ -468,16 +468,18 @@ public class SecurityRemediationTests
                 "Beam": true,
                 "UnknownLegacyPhoneSetting": true,
                 "PhoneDeviceId": "old-android-123",
-                "HomeTools": ["phone", "notes", "beam"],
-                "HomeHiddenTools": ["phone"]
+                "HomeTools": ["unknown_legacy_tool", "phone", "notes", "beam"],
+                "HomeHiddenTools": ["unknown_legacy_tool", "phone"]
             }
             """;
         var settings = JsonSerializer.Deserialize<AppSettings>(legacyJson)!;
         Assert.True(settings.Beam);
         var layout = HomeLayout.Read(settings);
-        Assert.DoesNotContain("phone", layout.ToolOrder);
-        Assert.DoesNotContain("phone", layout.HiddenTools);
-        Assert.Equal("notes", layout.ToolOrder[0]);
+        Assert.DoesNotContain("unknown_legacy_tool", layout.ToolOrder);
+        Assert.DoesNotContain("unknown_legacy_tool", layout.HiddenTools);
+        Assert.Contains("phone", layout.ToolOrder);
+        Assert.Contains("phone", layout.HiddenTools);
+        Assert.Equal("phone", layout.ToolOrder[0]);
     }
 
     [Theory]
