@@ -29,7 +29,7 @@ internal sealed class UpdateService : IDisposable
     /// <summary>HolyNotch's own update server: latest.json and the release files (tool/publish-desktop.ps1 puts them there).</summary>
     internal const string ServerBase = HolyNotchServer.Url + "/desktop/";
     /// <summary>The page with the downloads, opened where an update can't install itself (Linux).</summary>
-    internal const string DownloadPage = "https://sites.elifox.ch/holynotch";
+    internal const string DownloadPage = "https://holynotch.elifox.ch";
     static readonly Regex Sha256Hex = new(@"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
     internal const long MaxDownloadBytes = 256L * 1024 * 1024;
     internal const long MaxExecutableBytes = 512L * 1024 * 1024;

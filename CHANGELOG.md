@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- **Desktop updater fallback:** `UpdateService.CheckAsync()` now falls back to GitHub Releases whenever the HolyNotch update server lags behind (`version <= currentVersion`) as well as when unreachable or invalid.
+- **Desktop updater fallback:** `UpdateService.CheckAsync()` now falls back to GitHub Releases whenever the HolyNotch update server lags behind (`version <= currentVersion`) as well as when unreachable or invalid, and points downloads to `https://holynotch.elifox.ch`.
 - **Sync workflow hardening:** `holynotch-sync.yml` switched to manual dispatch only (`schedule:` removed) and safely skips issue creation/commenting when Issues are disabled on the repository.
 - **Desktop (Linux): MPRIS Position accuracy:** `LinuxMediaPlatform.ReadAsync()` now explicitly queries `Position` when omitted or zero during active playback so word-synced lyrics stay locked to the track.
 - **Mobile: cover-art lag (always one song behind):** Android `NotchListener` now always verifies `EXTRA_TITLE` before using notification artwork and tracks URI/digest/source updates for late or refreshed covers, while Dart `_media()` detects track changes before updating `_artKey`, clears stale covers immediately, and guards async color extraction against races.
