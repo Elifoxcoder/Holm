@@ -131,7 +131,8 @@ public sealed class FriendSecurityTests : IDisposable
 
         var note = new FriendNote(FriendNoteKind.Chat, "Me", DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Text: "hi", MessageId: Guid.NewGuid().ToString("N"));
         Assert.ThrowsAny<CryptographicException>(() => FriendNotes.Seal(me, new Friend { Topic = me.Topic, Key = p384Key }, note));
-        Assert.ThrowsAny<CryptographicException>(() => FriendNotes.Seal(me, new Friend { Topic = me.Topic, Key = secp256k1Key }, note));
+        var secpEx = Assert.ThrowsAny<Exception>(() => FriendNotes.Seal(me, new Friend { Topic = me.Topic, Key = secp256k1Key }, note));
+        Assert.True(secpEx is CryptographicException or PlatformNotSupportedException);
         string sealedJunk = FriendIdentity.Base64Url(new byte[32]);
         Assert.Null(FriendNotes.Open(me, $"wnf1 {p384Key} {sealedJunk}", out _));
         Assert.Null(FriendNotes.Open(me, $"wnf1 {secp256k1Key} {sealedJunk}", out _));
