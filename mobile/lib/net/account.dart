@@ -199,6 +199,10 @@ class AccountVault {
     return 'v1.${base64Url(concat([nonce, out.sublist(out.length - 16), out.sublist(0, out.length - 16)]))}';
   }
 
+  static Uint8List newDataKey() => randomBytes(32);
+
+  static String wrapDataKey(AccountKeys keys, String uid, Uint8List dataKey) => seal(keys.vaultKey, dataKey, 'vault:$uid');
+
   static Uint8List unwrapDataKey(AccountKeys keys, String uid, String wrapped) {
     try {
       return open(keys.vaultKey, wrapped, 'vault:$uid');
@@ -208,6 +212,9 @@ class AccountVault {
       throw const AccountException("The account's key couldn't be opened. Was the password changed on another device?");
     }
   }
+
+  static String sealSection(Uint8List dataKey, String uid, String section, List<int> plain) =>
+      seal(dataKey, plain, 'data:$uid/$section');
 
   static Uint8List openSection(Uint8List dataKey, String uid, String section, String sealedText) =>
       open(dataKey, sealedText, 'data:$uid/$section');
@@ -276,11 +283,24 @@ class FirebaseSession {
   const FirebaseSession(this.uid, this.idToken, this.refreshToken);
 }
 
-/// Firebase Authentication and Firestore over their REST APIs, read-only for the phone.
+/// A Firestore document as HolyNotch keeps it: string fields and its server updateTime.
+class FirebaseDocument {
+  final Map<String, String> fields;
+  final String? updateTime;
+  const FirebaseDocument(this.fields, this.updateTime);
+}
+
+/// Firebase Authentication and Firestore over their REST APIs.
 class Firebase {
   static final HttpClient _http = HttpClient()
     ..userAgent = 'Holm-Account/1'
     ..connectionTimeout = const Duration(seconds: 15);
+
+  static Future<FirebaseSession> signUp(String email, String signInSecret) async {
+    final j = await _send('POST', '$holyNotchUrl/v1/accounts:signUp?key=$firebaseApiKey',
+        jsonBody: {'email': email, 'password': signInSecret, 'returnSecureToken': true});
+    return FirebaseSession(j['localId'] as String, j['idToken'] as String, j['refreshToken'] as String);
+  }
 
   static Future<FirebaseSession> signIn(String email, String signInSecret) async {
     final j = await _send('POST', '$holyNotchUrl/v1/accounts:signInWithPassword?key=$firebaseApiKey',
@@ -295,14 +315,45 @@ class Firebase {
     return FirebaseSession(j['user_id'] as String, j['id_token'] as String, j['refresh_token'] as String);
   }
 
-  /// One string field of the document at [path] ("users/uid/sync/identity"), or null if there is none.
-  static Future<String?> field(String path, String name, String idToken) async {
+  /// The document at [path] ("users/uid"), or null if there is none.
+  static Future<FirebaseDocument?> getDocument(String path, String idToken) async {
     try {
       final j = await _send('GET',
           '$holyNotchUrl/v1/projects/$firebaseProject/databases/(default)/documents/$path', idToken: idToken);
-      return ((j['fields'] as Map<String, dynamic>?)?[name] as Map<String, dynamic>?)?['stringValue'] as String?;
+      final rawFields = j['fields'] as Map<String, dynamic>? ?? const {};
+      final fields = <String, String>{};
+      for (final entry in rawFields.entries) {
+        final v = (entry.value as Map<String, dynamic>?)?['stringValue'];
+        if (v is String) fields[entry.key] = v;
+      }
+      return FirebaseDocument(fields, j['updateTime'] as String?);
     } on AccountException catch (e) {
       if (e.code == 'NOT_FOUND') return null;
+      rethrow;
+    }
+  }
+
+  /// One string field of the document at [path] ("users/uid/sync/identity"), or null if there is none.
+  static Future<String?> field(String path, String name, String idToken) async {
+    final doc = await getDocument(path, idToken);
+    return doc?.fields[name];
+  }
+
+  /// Writes string [fields] to [path] with optimistic concurrency ([updateTime] or `currentDocument.exists=false`).
+  static Future<bool> put(String path, Map<String, String> fields, String idToken, {String? updateTime}) async {
+    final precondition = updateTime == null
+        ? 'currentDocument.exists=false'
+        : 'currentDocument.updateTime=${Uri.encodeQueryComponent(updateTime)}';
+    final map = <String, dynamic>{
+      for (final e in fields.entries) e.key: {'stringValue': e.value},
+    };
+    try {
+      await _send('PATCH',
+          '$holyNotchUrl/v1/projects/$firebaseProject/databases/(default)/documents/$path?$precondition',
+          jsonBody: {'fields': map}, idToken: idToken);
+      return true;
+    } on AccountException catch (e) {
+      if (e.code == 'FAILED_PRECONDITION' || e.code == 'ALREADY_EXISTS' || e.code == 'NOT_FOUND') return false;
       rethrow;
     }
   }
@@ -349,15 +400,20 @@ class Firebase {
     return status == 404 ? 'NOT_FOUND' : '$status';
   }
 
-  static String _describe(String code) => switch (code) {
+  static String describeError(String code) => switch (code) {
+        'EMAIL_EXISTS' => 'There is already a HolyNotch account with this email. Sign in instead.',
         'INVALID_LOGIN_CREDENTIALS' || 'EMAIL_NOT_FOUND' || 'INVALID_PASSWORD' => 'The email or the password is wrong.',
+        'WEAK_PASSWORD' => 'The password needs at least 10 characters.',
         'INVALID_EMAIL' => "That isn't an email address.",
         'USER_DISABLED' => 'This HolyNotch account has been switched off.',
         'TOO_MANY_ATTEMPTS_TRY_LATER' => 'Too many tries. Wait a few minutes and try again.',
         'TOKEN_EXPIRED' || 'INVALID_REFRESH_TOKEN' || 'INVALID_ID_TOKEN' || 'USER_NOT_FOUND' => 'You were signed out. Sign in again.',
+        'OPERATION_NOT_ALLOWED' => "Signing up with email isn't switched on for the HolyNotch account service yet.",
         'PERMISSION_DENIED' || 'UNAUTHENTICATED' => 'The HolyNotch account service refused this. Sign in again.',
         _ => 'The HolyNotch account service answered with an error ($code).',
       };
+
+  static String _describe(String code) => describeError(code);
 }
 
 /// What the phone takes from the account: the identity, the friends and the profile name.

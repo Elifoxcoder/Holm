@@ -144,10 +144,11 @@ class NearbyService {
   Future<void> _send(String type, Iterable<InternetAddress> targets) async {
     final udp = _udp;
     if (udp == null) return;
+    final port = _discoveryPort > 0 ? _discoveryPort : udp.port;
     final bytes = _packet(type);
     for (final t in targets) {
       try {
-        udp.send(bytes, t, _discoveryPort);
+        udp.send(bytes, t, port);
       } catch (_) {} // an interface that went away
     }
   }

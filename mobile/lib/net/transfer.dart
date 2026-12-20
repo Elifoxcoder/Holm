@@ -82,22 +82,72 @@ String _trim(String? text, int max) {
   return t.length > max ? t.substring(0, max) : t;
 }
 
+const _reservedDeviceNames = {
+  'CON', 'PRN', 'AUX', 'NUL', r'CONIN$', r'CONOUT$',
+  'COM0', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT0', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+};
+
+bool _isReservedDeviceName(String name) {
+  final dot = name.indexOf('.');
+  final first = (dot >= 0 ? name.substring(0, dot) : name).replaceFirst(RegExp(r'[. ]+$'), '').toUpperCase();
+  return _reservedDeviceNames.contains(first);
+}
+
+bool _isUnsafeFileNameRune(int r) {
+  if (r < 0x20 || r == 0x7f) return true;
+  if (r == 0x200e || r == 0x200f || r == 0x061c || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)) {
+    return true;
+  }
+  if (r == 0x200b || r == 0x200c || r == 0x200d || r == 0x00ad || r == 0x034f || r == 0x180e ||
+      r == 0x2028 || r == 0x2029 || r == 0xfeff || (r >= 0x2060 && r <= 0x2064) || (r >= 0xfff9 && r <= 0xfffb)) {
+    return true;
+  }
+  return r >= 0xe0000 && r <= 0xe007f;
+}
+
+String _normalizeFileName(String name) {
+  var n = name.trim().replaceFirst(RegExp(r'[. ]+$'), '');
+  if (n.isEmpty || RegExp(r'^\.+$').hasMatch(n)) return 'file';
+  if (n.startsWith('.')) {
+    final stripped = n.replaceFirst(RegExp(r'^\.+'), '').trim();
+    if (stripped.isEmpty) return 'file';
+    n = '_$stripped';
+  }
+  if (_isReservedDeviceName(n)) n = '_$n';
+  return n;
+}
+
 /// The same rules as FileTransfer.SafeFileName: a plain name that can only land in the target folder.
 String safeFileName(String? name) {
   var n = (name ?? '').replaceAll('\\', '/');
   n = n.substring(n.lastIndexOf('/') + 1);
   const invalid = '"<>|:*?\\/';
-  n = n.runes.map((r) {
+  final sb = StringBuffer();
+  var prevSpace = false;
+  for (final r in n.runes) {
     final c = String.fromCharCode(r);
-    final direction = r == 0x200e || r == 0x200f || r == 0x061c || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069);
-    return r < 0x20 || r == 0x7f || direction || invalid.contains(c) ? '_' : c;
-  }).join();
-  n = n.trim().replaceAll(RegExp(r'[. ]+$'), '');
-  if (n.isEmpty || RegExp(r'^\.+$').hasMatch(n)) n = 'file';
+    if (_isUnsafeFileNameRune(r) || invalid.contains(c)) {
+      sb.write('_');
+      prevSpace = false;
+    } else if (r == 0x20 || r == 0x09 || r == 0xa0) {
+      if (!prevSpace) sb.write(' ');
+      prevSpace = true;
+    } else {
+      sb.write(c);
+      prevSpace = false;
+    }
+  }
+  n = _normalizeFileName(sb.toString());
   if (n.length > 150) {
     var ext = p.extension(n);
     if (ext.length > 20) ext = '';
-    n = n.substring(0, 150 - ext.length) + ext;
+    n = _normalizeFileName(n.substring(0, 150 - ext.length) + ext);
+    if (n.length > 150) {
+      var postExt = p.extension(n);
+      if (postExt.length > 20) postExt = '';
+      n = n.substring(0, 150 - postExt.length) + postExt;
+    }
   }
   return n;
 }
@@ -287,9 +337,15 @@ Future<Received?> receiveTransfer(SecureChannel channel, Future<bool> Function(S
     progress?.call(offer, 1);
     return Received(offer, saved, offer.isText ? utf8.decode(textBytes.takeBytes(), allowMalformed: true) : null);
   } catch (_) {
+    // Delete any partial or already-written batch files on failure, matching FileTransfer.cs.
     if (current != null) {
       try {
         File(current).deleteSync();
+      } catch (_) {}
+    }
+    for (final written in saved) {
+      try {
+        File(written).deleteSync();
       } catch (_) {}
     }
     rethrow;

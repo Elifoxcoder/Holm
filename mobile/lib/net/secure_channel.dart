@@ -52,6 +52,7 @@ class SecureChannel {
   final Uint8List _key;
   final int _sendDirection, _receiveDirection;
   int _sent = 0, _received = 0;
+  bool _broken = false;
   Future<void> _writes = Future.value();
 
   SecureChannel._(this.socket, this._reader, this._key, bool initiator,
@@ -143,6 +144,7 @@ class SecureChannel {
   }
 
   Future<void> send(List<int> plaintext) {
+    if (_broken) return Future.error(const SocketException('Channel closed after an earlier error.'));
     if (plaintext.length > maxPlaintext) throw ArgumentError('Frame too large.');
     final sealed = aesGcm(true, _key, _nonce(_sendDirection, _sent++), Uint8List.fromList(plaintext));
     final frame = Uint8List(4 + sealed.length);
@@ -153,11 +155,17 @@ class SecureChannel {
   }
 
   Future<Uint8List> receive() async {
-    final header = await _reader.read(4);
-    final length = ByteData.sublistView(header).getInt32(0);
-    if (length < _tag || length > maxPlaintext + _tag) throw const FormatException('Bad frame length.');
-    final data = await _reader.read(length);
-    return aesGcm(false, _key, _nonce(_receiveDirection, _received++), data);
+    if (_broken) throw const SocketException('Channel closed after an earlier error.');
+    try {
+      final header = await _reader.read(4);
+      final length = ByteData.sublistView(header).getInt32(0);
+      if (length < _tag || length > maxPlaintext + _tag) throw const FormatException('Bad frame length.');
+      final data = await _reader.read(length);
+      return aesGcm(false, _key, _nonce(_receiveDirection, _received++), data);
+    } catch (_) {
+      _broken = true;
+      rethrow;
+    }
   }
 
   Future<void> close() async {

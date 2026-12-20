@@ -4,9 +4,13 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:holm_mobile/app_state.dart';
 import 'package:holm_mobile/net/account.dart';
 import 'package:holm_mobile/net/crypto.dart';
 import 'package:holm_mobile/net/relay.dart';
+import 'package:holm_mobile/ui/account_page.dart';
+import 'package:holm_mobile/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pointycastle/export.dart';
 
 const email = ' Elias@Example.CH ';
@@ -52,5 +56,82 @@ void main() {
     final secret = List.generate(16, (i) => 200 + i);
     expect(toHex(ShareSecret.key(secret)), '484fdaa2e312f82fd91a11f1508bccd84d23b8a858760785e0d6de714160106f');
     expect(toHex(ShareSecret.relayToken(secret)), '4e640f12cfad415f89f121f5209ee840417200b3b9bd4d55e70f123dbc275773');
+  });
+
+  test('newDataKey, wrapDataKey, and sealSection round-trip and bind context', () {
+    final keys = AccountKeys(signIn, Uint8List.fromList(List.generate(32, (i) => int.parse(vault.substring(i * 2, i * 2 + 2), radix: 16))));
+    final dataKey = AccountVault.newDataKey();
+    expect(dataKey.length, 32);
+    final wrappedKey = AccountVault.wrapDataKey(keys, 'uid-new', dataKey);
+    expect(wrappedKey, startsWith('v1.'));
+    expect(AccountVault.unwrapDataKey(keys, 'uid-new', wrappedKey), dataKey);
+    expect(() => AccountVault.unwrapDataKey(keys, 'uid-other', wrappedKey), throwsA(isA<AccountException>()));
+
+    final sealed = AccountVault.sealSection(dataKey, 'uid-new', 'identity', utf8.encode('{"Topic":"wnf-test"}'));
+    expect(sealed, startsWith('v1.'));
+    expect(utf8.decode(AccountVault.openSection(dataKey, 'uid-new', 'identity', sealed)), '{"Topic":"wnf-test"}');
+    expect(() => AccountVault.openSection(dataKey, 'uid-new', 'friends', sealed), throwsA(anything));
+  });
+
+  test('Firebase error descriptions cover sign-up and sign-in error codes', () {
+    expect(Firebase.describeError('EMAIL_EXISTS'), contains('Sign in instead'));
+    expect(Firebase.describeError('WEAK_PASSWORD'), contains('10 characters'));
+    expect(Firebase.describeError('OPERATION_NOT_ALLOWED'), contains('switched on'));
+    expect(Firebase.describeError('TOO_MANY_ATTEMPTS_TRY_LATER'), contains('Too many tries'));
+    expect(Firebase.describeError('INVALID_EMAIL'), contains('email address'));
+  });
+
+  test('AppState.signUp validates email and minimum 10-character password locally', () async {
+    final state = AppState();
+    expect(await state.signUp('not-an-email', 'longenough1'), 'Type your email address.');
+    expect(state.lastAccountErrorCode, 'INVALID_EMAIL');
+    expect(await state.signUp('user@example.com', 'short9'), 'The password needs at least 10 characters.');
+    expect(state.lastAccountErrorCode, 'WEAK_PASSWORD');
+  });
+
+  testWidgets('account sheet switches between Sign in and Create account keeping email', (tester) async {
+    final state = AppState();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showAccount(context, state),
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sign in'), findsWidgets);
+    expect(find.text('Create account'), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, 'Email'), 'alex@example.ch');
+
+    await tester.tap(find.text('Create account'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(TextField, 'Email'), findsOneWidget);
+    expect(tester.widget<TextField>(find.widgetWithText(TextField, 'Email')).controller!.text, 'alex@example.ch');
+    expect(find.widgetWithText(TextField, 'Confirm password'), findsOneWidget);
+    expect(find.text('At least 10 characters'), findsOneWidget);
+
+    await tester.enterText(find.widgetWithText(TextField, 'Password (at least 10 characters)'), 'short');
+    await tester.pump();
+    expect(find.text('5 of 10 characters'), findsOneWidget);
+
+    await tester.enterText(find.widgetWithText(TextField, 'Password (at least 10 characters)'), 'longenough10');
+    await tester.enterText(find.widgetWithText(TextField, 'Confirm password'), 'different10');
+    await tester.pump();
+    expect(find.text('Password length looks good'), findsOneWidget);
+    expect(find.text('Passwords do not match.'), findsOneWidget);
+
+    await tester.enterText(find.widgetWithText(TextField, 'Confirm password'), 'longenough10');
+    await tester.pump();
+    expect(find.text('Passwords match'), findsOneWidget);
+
+    // Must require privacy checkbox in Create account mode.
+    await tester.tap(find.widgetWithText(PillButton, 'Create account'));
+    await tester.pump();
+    expect(find.text("Tick the box once you've read what the account keeps."), findsOneWidget);
   });
 }

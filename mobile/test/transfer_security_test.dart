@@ -121,4 +121,22 @@ void main() {
       await pair.server.close();
     }
   });
+
+  test('a framing error permanently closes the channel (fail closed)', () async {
+    final pair = await channels();
+    try {
+      await pair.sender.send([1, 2, 3]);
+      expect(await pair.receiver.receive(), [1, 2, 3]);
+      // Send a bogus frame length directly on the underlying socket.
+      pair.sender.socket!.add([0, 0, 0, 1]);
+      await pair.sender.socket!.flush();
+      await expectLater(pair.receiver.receive(), throwsA(isA<FormatException>()));
+      await expectLater(pair.receiver.receive(), throwsA(isA<SocketException>()));
+      await expectLater(pair.receiver.send([1]), throwsA(isA<SocketException>()));
+    } finally {
+      await pair.sender.close();
+      await pair.receiver.close();
+      await pair.server.close();
+    }
+  });
 }

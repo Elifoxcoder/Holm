@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'crypto.dart';
+import 'net_security.dart';
 import 'secure_channel.dart';
 import 'server.dart';
 
@@ -51,7 +52,7 @@ class RelayLink {
       final reader = ByteReader(socket);
       // The relay answers only once both sides are there.
       final reply = await _readLine(reader);
-      if (reply != 'ok') throw SocketException('The relay said: $reply');
+      if (reply != 'ok') throw SocketException('The relay said: ${_safeReply(reply)}');
       return SecureChannel.withKey(socket, reader, ShareSecret.key(secret), initiator: initiator);
     } catch (_) {
       socket.destroy();
@@ -74,7 +75,7 @@ class RelayLink {
       });
       final reader = ByteReader(bytesStream);
       final reply = await _readLine(reader);
-      if (reply != 'ok') throw SocketException('The WSS relay said: $reply');
+      if (reply != 'ok') throw SocketException('The WSS relay said: ${_safeReply(reply)}');
       return SecureChannel.withWebSocket(ws, reader, ShareSecret.key(secret), initiator: initiator, remoteAddr: relayHost);
     } catch (_) {
       unawaited(ws.close().catchError((_) {}));
@@ -102,7 +103,11 @@ class RelayLink {
 
   /// IPv4 addresses first, five seconds each: a network that drops IPv6 must not spend the whole wait on one address.
   static Future<Socket> _reach(String host, int port) async {
+    final allowLocal = host == '127.0.0.1' || host == 'localhost';
     final addresses = InternetAddress.tryParse(host) != null ? [InternetAddress(host)] : await InternetAddress.lookup(host);
+    if (!allowLocal && addresses.any((a) => !isPublicAddress(a))) {
+      throw const SocketException('Blocked connection to a non-public relay address.');
+    }
     addresses.sort((a, b) => (a.type == InternetAddressType.IPv4 ? 0 : 1) - (b.type == InternetAddressType.IPv4 ? 0 : 1));
     Object? last;
     for (final address in addresses) {
@@ -123,5 +128,10 @@ class RelayLink {
       line.writeCharCode(b);
     }
     throw const SocketException('The relay sent something unexpected.');
+  }
+
+  static String _safeReply(String reply) {
+    final clean = reply.runes.where((r) => r >= 0x20 && r < 0x7f).map(String.fromCharCode).join();
+    return clean.length > 120 ? clean.substring(0, 120) : clean;
   }
 }

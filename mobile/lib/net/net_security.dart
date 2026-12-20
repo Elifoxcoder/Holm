@@ -69,7 +69,8 @@ bool isPublicHost(String? host) {
   return name.split('.').every(label.hasMatch);
 }
 
-/// The URL policy shared by friend cards, saved cards and every inbox request. Null means no value was supplied.
+/// The URL policy shared by friend cards, saved cards and every inbox request (SharingGuards.IsSafeInboxServerUri).
+/// Null means no value was supplied or the URL is unsafe (requires HTTPS on default port 443, root path, public host).
 String? normalizeHttpsServer(String? server) {
   if (server == null) return null;
   var candidate = server.trim();
@@ -78,6 +79,8 @@ String? normalizeHttpsServer(String? server) {
   final uri = Uri.tryParse(candidate);
   if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) return null;
   if (uri.authority.contains('@') || candidate.contains('?') || candidate.contains('#')) return null;
+  if (uri.hasPort && uri.port != 443) return null;
+  if (uri.path.isNotEmpty && uri.path != '/') return null;
   if (!isPublicHost(uri.host)) return null;
   while (candidate.endsWith('/')) {
     candidate = candidate.substring(0, candidate.length - 1);

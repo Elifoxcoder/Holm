@@ -78,6 +78,8 @@ void main() {
     expect(safeFileName('../../etc/passwd'), 'passwd');
     expect(safeFileName('a:b*c?.txt'), 'a_b_c_.txt');
     expect(safeFileName('photo${String.fromCharCode(0x202E)}gpj.exe'), 'photo_gpj.exe');
+    expect(safeFileName('CON.txt.bak'), '_CON.txt.bak');
+    expect(safeFileName('.env'), '_env');
     expect(safeFileName('  '), 'file');
   });
 

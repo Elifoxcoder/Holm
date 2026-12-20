@@ -165,6 +165,7 @@ class AppState extends ChangeNotifier {
   bool foreground = true;
   bool accountBusy = false;
   String? accountError;
+  String? lastAccountErrorCode;
   final Map<String, OwnDevice> _devices = {};
   DateTime? _announced;
   bool clipboardSync = false; // send what's copied here when the app opens, copy texts that arrive
@@ -1105,25 +1106,74 @@ class AppState extends ChangeNotifier {
       ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
   }
 
-  /// Signs in, opens the vault and takes the account's identity and friends. Null when it worked, else why not.
-  Future<String?> signIn(String email, String password) async {
+  /// Creates a new HolyNotch account, wraps a fresh data key in its vault, and signs in. Null when it worked.
+  Future<String?> signUp(String email, String password) async {
+    final normalizedEmail = AccountKeys.normalizeEmail(email);
+    if (!normalizedEmail.contains('@') || normalizedEmail.length < 5) {
+      lastAccountErrorCode = 'INVALID_EMAIL';
+      return 'Type your email address.';
+    }
+    if (password.length < 10) {
+      lastAccountErrorCode = 'WEAK_PASSWORD';
+      return 'The password needs at least 10 characters.';
+    }
     accountBusy = true;
     accountError = null;
+    lastAccountErrorCode = null;
     notifyListeners();
     try {
-      final keys = await AccountKeys.derive(email, password);
-      final session = await Firebase.signIn(AccountKeys.normalizeEmail(email), keys.signInSecret);
-      final wrapped = await Firebase.field('users/${session.uid}', 'vault', session.idToken);
-      if (wrapped == null) return 'This account has no data yet. Sign in to it in HolyNotch on your PC first.';
-      final dataKey = AccountVault.unwrapDataKey(keys, session.uid, wrapped);
-      final data = await AccountData.fetch(session.uid, session.idToken, dataKey);
-      if (!data.hasIdentity) {
-        return "HolyNotch on your PC hasn't put your friends key into the account yet. Open HolyNotch there, check that you're signed in, and try again.";
+      final keys = await AccountKeys.derive(normalizedEmail, password);
+      final session = await Firebase.signUp(normalizedEmail, keys.signInSecret);
+      final dataKey = AccountVault.newDataKey();
+      final wrapped = AccountVault.wrapDataKey(keys, session.uid, dataKey);
+      if (!await Firebase.put('users/${session.uid}', {'vault': wrapped}, session.idToken)) {
+        throw const AccountException('The account vault could not be initialized. Try signing in.');
       }
-      account = AccountInfo(AccountKeys.normalizeEmail(email), session.uid, session.refreshToken, dataKey);
+      account = AccountInfo(normalizedEmail, session.uid, session.refreshToken, dataKey);
+      announceDevice(force: true);
+      unawaited(refreshAccount());
+      return null;
+    } on AccountException catch (e) {
+      lastAccountErrorCode = e.code;
+      return e.message;
+    } catch (e) {
+      return "Couldn't create account: $e";
+    } finally {
+      accountBusy = false;
+      _changed();
+    }
+  }
+
+  /// Signs in, opens (or initializes) the vault, and takes the account's identity and friends. Null when it worked.
+  Future<String?> signIn(String email, String password) async {
+    final normalizedEmail = AccountKeys.normalizeEmail(email);
+    accountBusy = true;
+    accountError = null;
+    lastAccountErrorCode = null;
+    notifyListeners();
+    try {
+      final keys = await AccountKeys.derive(normalizedEmail, password);
+      final session = await Firebase.signIn(normalizedEmail, keys.signInSecret);
+      final userDoc = await Firebase.getDocument('users/${session.uid}', session.idToken);
+      final Uint8List dataKey;
+      final existingVault = userDoc?.fields['vault'];
+      if (existingVault != null) {
+        dataKey = AccountVault.unwrapDataKey(keys, session.uid, existingVault);
+      } else {
+        // Signed up, but the key never reached the account (e.g. dropped connection): initialize it now.
+        dataKey = AccountVault.newDataKey();
+        final wrapped = AccountVault.wrapDataKey(keys, session.uid, dataKey);
+        if (!await Firebase.put('users/${session.uid}', {'vault': wrapped}, session.idToken,
+            updateTime: userDoc?.updateTime)) {
+          throw const AccountException('The account changed while signing in. Try again.');
+        }
+      }
+      final data = await AccountData.fetch(session.uid, session.idToken, dataKey);
+      account = AccountInfo(normalizedEmail, session.uid, session.refreshToken, dataKey);
       _apply(data);
       return null;
     } on AccountException catch (e) {
+      lastAccountErrorCode = e.code;
       return e.message;
     } catch (e) {
       return "Couldn't sign in: $e";
@@ -1196,6 +1246,7 @@ class AppState extends ChangeNotifier {
   void signOut() {
     account = null;
     accountError = null;
+    lastAccountErrorCode = null;
     _devices.clear();
     clipboardSync = false;
     syncTargetId = null;

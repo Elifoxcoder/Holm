@@ -105,6 +105,8 @@ void main() {
       'https://user@example.com',
       'https://example.com?x=1',
       'https://example.com#fragment',
+      'https://example.com:8443',
+      'https://example.com/subpath',
       'https://127.0.0.1',
       'https://10.0.0.1',
       'https://192.168.1.1',
@@ -115,7 +117,8 @@ void main() {
       expect(parseFriendCode(cardWithServer(me, server)), isNull, reason: server);
     }
     expect(parseFriendCode(cardWithServer(me, 'https://relay.holmnotch.ch'))?.server, 'https://relay.holmnotch.ch');
-    expect(parseFriendCode(cardWithServer(me, 'https://example.com:8443/base/'))?.server, 'https://example.com:8443/base');
+    expect(parseFriendCode(cardWithServer(me, 'https://example.com/'))?.server, 'https://example.com');
+    expect(parseFriendCode(cardWithServer(me, 'https://example.com:443/'))?.server, 'https://example.com:443');
     expect(parseFriendCode(cardWithServer(me, null))?.server, isNull); // old card: compatible ntfy reader
   });
 
@@ -175,6 +178,15 @@ void main() {
     expect(cleanGifUrl('https://evil.example/track.gif'), isNull);
     expect(cleanGifUrl('https://media.giphy.com:8443/media/abc/giphy.gif'), isNull);
     expect(cleanGifUrl('https://user@media.giphy.com/media/abc/giphy.gif'), isNull);
+  });
+
+  test('padded P-256 public keys in friend cards canonicalize to unpadded 122 chars', () {
+    final me = Identity.create('Alex');
+    final paddedKey = '${me.publicKey}==';
+    final card = {'n': me.name, 't': me.topic, 'k': paddedKey, 's': relayServer};
+    final parsed = parseFriendCode('WNF1.${base64Url(utf8.encode(jsonEncode(card)))}')!;
+    expect(parsed.key, me.publicKey);
+    expect(parsed.key.length, 122);
   });
 
   test('file sends refuse to start without the explicit name-and-size confirmation', () async {

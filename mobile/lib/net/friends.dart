@@ -227,7 +227,8 @@ Friend? parseFriendCode(String? text) {
     final card = jsonDecode(utf8.decode(fromBase64Url(match.group(0)!.substring(5)))) as Map<String, dynamic>;
     final t = card['t'] as String?, k = card['k'] as String?;
     if (t == null || k == null || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(t)) return null;
-    parseSpki(fromBase64Url(k));
+    final canonicalKey = canonicalP256Key(k);
+    if (canonicalKey == null) return null;
     final suppliedServer = card['s'];
     if (suppliedServer != null && suppliedServer is! String) return null;
     final server = normalizeHttpsServer(suppliedServer as String?);
@@ -235,7 +236,7 @@ Friend? parseFriendCode(String? text) {
     var name = ((card['n'] as String?) ?? '').runes.where((r) => r >= 0x20).map(String.fromCharCode).join().trim();
     if (name.isEmpty) name = 'Friend';
     if (name.length > 40) name = name.substring(0, 40);
-    return Friend(name: name, topic: t, key: k, server: server);
+    return Friend(name: name, topic: t, key: canonicalKey, server: server);
   } catch (_) {
     return null;
   }
@@ -351,10 +352,12 @@ class Notes {
     final parts = text.substring(prefix.length).split(' ');
     if (parts.length != 2) return null;
     try {
+      final senderKey = canonicalP256Key(parts[0]);
+      if (senderKey == null) return null;
       final sealed = fromBase64Url(parts[1]);
       if (sealed.length < 12 + 16 + 2) return null;
       final nonce = sealed.sublist(0, 12), tag = sealed.sublist(12, 28), ct = sealed.sublist(28);
-      final plain = aesGcm(false, Uint8List.fromList(_sharedKey(me.key, parts[0])), nonce, concat([ct, tag]), utf8.encode(me.topic));
+      final plain = aesGcm(false, Uint8List.fromList(_sharedKey(me.key, senderKey)), nonce, concat([ct, tag]), utf8.encode(me.topic));
       final dto = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
       final from = ((dto['F'] as String?) ?? '').runes.where((r) => r >= 0x20).take(40).map(String.fromCharCode).join().trim();
       final kind = dto['K'] as String?;
@@ -362,7 +365,7 @@ class Notes {
       final noteId = dto['J'];
       final fields = Map<String, dynamic>.from(dto);
       if (noteId is! String || !isNoteId(noteId)) fields.remove('J');
-      return (Note(kind, from, (dto['T'] as num?)?.toInt() ?? 0, fields), parts[0]);
+      return (Note(kind, from, (dto['T'] as num?)?.toInt() ?? 0, fields), senderKey);
     } catch (_) {
       return null;
     }

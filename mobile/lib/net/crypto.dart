@@ -103,6 +103,21 @@ ECPublicKey parseSpki(List<int> bytes) {
   return ECPublicKey(point, _curve);
 }
 
+/// Validates a P-256 SubjectPublicKeyInfo string and returns its canonical unpadded 122-char Base64Url form.
+String? canonicalP256Key(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed.length > 200) return null;
+  if (!RegExp(r'^[A-Za-z0-9_-]+={0,2}$').hasMatch(trimmed)) return null;
+  try {
+    final spki = fromBase64Url(trimmed);
+    parseSpki(spki);
+    return base64Url(spki);
+  } catch (_) {
+    return null;
+  }
+}
+
 /// AES-256-GCM with a 16-byte tag. Encrypting returns ciphertext || tag; decrypting takes the same and throws
 /// [InvalidCipherTextException] when the tag doesn't match.
 Uint8List aesGcm(bool encrypt, Uint8List key, Uint8List nonce, Uint8List input, [List<int>? aad]) {
