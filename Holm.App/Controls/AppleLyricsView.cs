@@ -21,13 +21,13 @@ namespace Holm.App.Controls;
 /// </summary>
 internal sealed class AppleLyricsView : Control
 {
-    public const double PreferredHeight = 142;
+    public const double PreferredHeight = 164;
 
     const double BaseFontSize = 16.0;
     const double LineHeightFactor = 1.24;
     const double LineGap = 11.0;
     const double InactiveScale = 0.88;
-    const double FocalRatio = 0.42;
+    const double FocalRatio = 0.48;
     const double IntroMinSeconds = 1.2;
     const double InstrumentalGapSeconds = 3.5;
     const double SeekOverrideSeconds = 0.65;
@@ -39,8 +39,8 @@ internal sealed class AppleLyricsView : Control
         GradientStops =
         {
             new GradientStop(Color.FromArgb(0x00, 0, 0, 0), 0.00),
-            new GradientStop(Color.FromArgb(0xFF, 0, 0, 0), 0.18),
-            new GradientStop(Color.FromArgb(0xFF, 0, 0, 0), 0.82),
+            new GradientStop(Color.FromArgb(0xFF, 0, 0, 0), 0.08),
+            new GradientStop(Color.FromArgb(0xFF, 0, 0, 0), 0.86),
             new GradientStop(Color.FromArgb(0x00, 0, 0, 0), 1.00),
         },
     }.ToImmutable();
@@ -351,6 +351,7 @@ internal sealed class AppleLyricsView : Control
         else if (focus.ActiveIndex >= 0 && focus.ActiveIndex < _layouts.Count)
         {
             _targetScrollY = _layouts[focus.ActiveIndex].CenterY - focalY;
+            _targetScrollY = Math.Min(_targetScrollY, _layouts[focus.ActiveIndex].TopY - 16.0);
         }
         else if (_layouts.Count > 0)
         {
@@ -638,6 +639,11 @@ internal sealed class AppleLyricsView : Control
             double lineOpacity = inactiveOpacity + (1.0 - inactiveOpacity) * blend;
             if (line.Index == _hoveredLine && blend < 0.5)
                 lineOpacity = Math.Min(0.85, lineOpacity + 0.24);
+            if (blend < 0.8)
+            {
+                double topFade = Math.Clamp((screenTop + 4.0) / 14.0, 0.0, 1.0);
+                lineOpacity *= topFade;
+            }
 
             double pivotY = line.Height * 0.5;
             var transform = Matrix.CreateTranslation(0, -pivotY)

@@ -14,6 +14,11 @@ namespace WinNotch.Updates;
 /// <summary>Replaces the portable executable after this process exits, keeping the same path and settings.</summary>
 internal static class UpdateInstaller
 {
+    static readonly UnixFileMode LinuxExecutableMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+        | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+        | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
     static string PowerShellPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
         "WindowsPowerShell", "v1.0", "powershell.exe");
 
@@ -22,18 +27,54 @@ internal static class UpdateInstaller
     {
         get
         {
-            if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
-                return "Automatic updates are available for the Windows x64 version.";
-            if (Assembly.GetExecutingAssembly().Location.Length != 0 || Environment.ProcessPath is not { } path
-                || !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                return "Run the published HolyNotch executable to install updates automatically.";
-            if (!File.Exists(PowerShellPath))
-                return "Windows PowerShell is unavailable. Download the update from the release page.";
-            return null;
+            if (OperatingSystem.IsWindows())
+            {
+                if (!Environment.Is64BitProcess)
+                    return "Automatic updates are available for the Windows x64 and Linux x64 versions.";
+                if (Assembly.GetExecutingAssembly().Location.Length != 0 || Environment.ProcessPath is not { } path
+                    || !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    return "Run the published HolyNotch executable to install updates automatically.";
+                if (!File.Exists(PowerShellPath))
+                    return "Windows PowerShell is unavailable. Download the update from the release page.";
+                return null;
+            }
+            if (OperatingSystem.IsLinux() && Environment.Is64BitProcess)
+            {
+                if (Assembly.GetExecutingAssembly().Location.Length != 0 || string.IsNullOrEmpty(Environment.ProcessPath))
+                    return "Run the published HolyNotch executable to install updates automatically.";
+                string target = Path.GetFullPath(Environment.ProcessPath);
+                if (!File.Exists(target) || SecurityGuards.IsLink(target))
+                    return "Automatic updates cannot replace a linked executable.";
+                string? directory = Path.GetDirectoryName(target);
+                if (string.IsNullOrEmpty(directory))
+                    return "HolyNotch cannot update this folder. Move the app to a folder you can write to, then try again.";
+                return CheckDirectoryWritable(directory);
+            }
+            return "Automatic updates are available for the Windows x64 and Linux x64 versions.";
         }
     }
 
-    /// <summary>Returns only after the helper has staged and verified the replacement. The caller may then shut down.</summary>
+    static string? CheckDirectoryWritable(string directory)
+    {
+        if (SecurityGuards.IsLink(directory))
+            return "Automatic updates cannot replace an executable inside a linked directory.";
+        string probe = Path.Combine(directory, ".holynotch-write-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            return null;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return "HolyNotch cannot update this folder. Move the app to a folder you can write to, then try again.";
+        }
+        finally
+        {
+            try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+        }
+    }
+
+    /// <summary>Returns only after the replacement has been staged and verified (or atomically installed on Linux). The caller may then shut down.</summary>
     public static async Task BeginInstallAsync(string stagedExecutable, Version expectedVersion, CancellationToken cancellationToken = default)
     {
         if (UnavailableReason is { } reason) throw new InvalidOperationException(reason);
@@ -41,6 +82,12 @@ internal static class UpdateInstaller
         string target = Environment.ProcessPath!;
         if (Normalize(expectedVersion) <= Normalize(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0)))
             throw new InvalidOperationException("The update must be newer than the running version.");
+
+        if (OperatingSystem.IsLinux())
+        {
+            await BeginInstallLinuxAsync(stagedExecutable, expectedVersion, cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
         string work = Path.Combine(SecurityGuards.GetPrivateTempDirectory("Updates"), Guid.NewGuid().ToString("N"));
         SecurityGuards.EnsurePrivateDirectory(work);
@@ -75,6 +122,93 @@ internal static class UpdateInstaller
             // The helper observes this before replacing anything; the original app remains running.
             try { File.WriteAllText(plan.CancelPath, "cancel"); } catch { }
             throw;
+        }
+    }
+
+    internal static Task BeginInstallLinuxAsync(string stagedExecutable, Version expectedVersion, CancellationToken ct)
+        => ReplaceLinuxExecutableAsync(Environment.ProcessPath!, stagedExecutable, expectedVersion, launchRelaunch: true, ct);
+
+    internal static async Task ReplaceLinuxExecutableAsync(
+        string target, string stagedExecutable, Version expectedVersion, bool launchRelaunch, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        target = Path.GetFullPath(target);
+        stagedExecutable = Path.GetFullPath(stagedExecutable);
+        if (string.Equals(target, stagedExecutable, StringComparison.Ordinal))
+            throw new InvalidOperationException("The downloaded update must be separate from the running app.");
+        if (!File.Exists(target) || !File.Exists(stagedExecutable))
+            throw new FileNotFoundException("The app or downloaded update is missing.");
+        if (SecurityGuards.IsLink(target) || SecurityGuards.IsLink(stagedExecutable))
+            throw new InvalidOperationException("Automatic updates cannot replace a linked executable.");
+        string directory = Path.GetDirectoryName(target)!;
+        if (SecurityGuards.IsLink(directory))
+            throw new InvalidOperationException("Automatic updates cannot replace an executable inside a linked directory.");
+
+        UpdateService.ValidateLinuxExecutable(stagedExecutable);
+        _ = expectedVersion;
+
+        string sourceHash = HashFile(stagedExecutable);
+        string pendingPath = Path.Combine(directory, ".holynotch-update-" + Guid.NewGuid().ToString("N") + ".tmp");
+        bool replaced = false;
+        try
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                Options = FileOptions.Asynchronous,
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = LinuxExecutableMode;
+
+            await using (var input = new FileStream(stagedExecutable, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, useAsync: true))
+            await using (var output = new FileStream(pendingPath, options))
+            {
+                await input.CopyToAsync(output, ct).ConfigureAwait(false);
+                await output.FlushAsync(ct).ConfigureAwait(false);
+                output.Flush(flushToDisk: true);
+            }
+            if (OperatingSystem.IsLinux())
+                File.SetUnixFileMode(pendingPath, LinuxExecutableMode);
+
+            if (!CryptographicOperations.FixedTimeEquals(
+                    Convert.FromHexString(HashFile(pendingPath)),
+                    Convert.FromHexString(sourceHash)))
+                throw new InvalidDataException("An update file changed unexpectedly. Nothing else will be replaced.");
+
+            ct.ThrowIfCancellationRequested();
+            if (SecurityGuards.IsLink(directory) || SecurityGuards.IsLink(target) || SecurityGuards.IsLink(pendingPath))
+                throw new InvalidOperationException("The update paths are not safe to use.");
+
+            File.Move(pendingPath, target, overwrite: true);
+            replaced = true;
+        }
+        finally
+        {
+            if (!replaced)
+            {
+                try { if (File.Exists(pendingPath)) File.Delete(pendingPath); } catch { }
+            }
+        }
+
+        if (launchRelaunch)
+        {
+            var start = new ProcessStartInfo("/bin/sh")
+            {
+                UseShellExecute = false,
+                WorkingDirectory = directory,
+            };
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add("sleep 0.6; exec \"$1\"");
+            start.ArgumentList.Add("--");
+            start.ArgumentList.Add(target);
+            using var relaunch = Process.Start(start) ?? throw new IOException("The updated app could not be restarted.");
+        }
+
+        if (DownloadCleanupRoot(stagedExecutable) is { } cleanupRoot && !SecurityGuards.IsLink(cleanupRoot))
+        {
+            try { Directory.Delete(cleanupRoot, recursive: true); } catch { }
         }
     }
 
@@ -175,7 +309,10 @@ internal static class UpdateInstaller
     {
         var directory = new FileInfo(Path.GetFullPath(source)).Directory;
         var root = directory?.Parent;
-        if (!string.Equals(Path.GetFileName(source), "HolyNotch.exe", StringComparison.OrdinalIgnoreCase)
+        string fileName = Path.GetFileName(source);
+        bool isExpectedExecutable = string.Equals(fileName, "HolyNotch.exe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(fileName, "HolyNotch", StringComparison.Ordinal);
+        if (!isExpectedExecutable
             || directory == null || !Guid.TryParseExact(directory.Name, "N", out _)
             || root == null || !root.Name.StartsWith("Holm-update-", StringComparison.Ordinal)
             || !Guid.TryParseExact(root.Name.Substring("Holm-update-".Length), "N", out _)

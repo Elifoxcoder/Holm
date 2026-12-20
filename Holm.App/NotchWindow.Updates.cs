@@ -16,10 +16,10 @@ using WinNotch.Updates;
 namespace Holm.App;
 
 /// <summary>
-/// Updates (the WPF app's MainWindow.Updates.cs; UpdateService and UpdateInstaller linked): a look at GitHub's latest
+/// Updates (the WPF app's MainWindow.Updates.cs; UpdateService and UpdateInstaller linked): a look at the latest
 /// release shortly after start and every two hours, a pop-out and a row in the open notch when one is out, and the
-/// Updates page in the Holm window. On Windows the update replaces this file and Holm restarts, as the WPF app does;
-/// on Linux, where there is no Holm.exe to replace, the button opens the release page.
+/// Updates page in the Holm window. On Windows x64 and Linux x64 the update replaces this executable in place and
+/// HolyNotch restarts; elsewhere the button opens the release page.
 /// </summary>
 public sealed partial class NotchWindow
 {
@@ -39,8 +39,8 @@ public sealed partial class NotchWindow
 
     bool HasUpdateNotification => _availableUpdate is { } update && update.Version != _dismissedUpdateVersion;
 
-    /// <summary>Where the update goes without the Windows installer: the release's own page.</summary>
-    static bool InstallsItself => OperatingSystem.IsWindows();
+    /// <summary>True on platforms where the updater can replace the running executable in place (Windows x64 and Linux x64).</summary>
+    static bool InstallsItself => OperatingSystem.IsWindows() || (OperatingSystem.IsLinux() && Environment.Is64BitProcess);
 
     void InitUpdates()
     {
@@ -256,7 +256,7 @@ public sealed partial class NotchWindow
         row.HorizontalAlignment = HorizontalAlignment.Stretch;
         button.Margin = new Thickness(0, 0, 0, 8);
         button.IsEnabled = !_installingUpdate;
-        ToolTip.SetTip(button, L10n.T("Update and restart HolyNotch"));
+        ToolTip.SetTip(button, InstallsItself ? L10n.T("Update and restart HolyNotch") : L10n.T("Opens the release page to download it."));
         button.Click += async () =>
         {
             SetExpanded(false);

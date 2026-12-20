@@ -1,5 +1,7 @@
 using System;
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Formats.Tar;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -28,8 +30,12 @@ internal sealed class UpdateService : IDisposable
     internal const string LatestReleaseUrl = "https://api.github.com/repos/Elifoxcoder/Holm/releases/latest";
     /// <summary>HolyNotch's own update server: latest.json and the release files (tool/publish-desktop.ps1 puts them there).</summary>
     internal const string ServerBase = HolyNotchServer.Url + "/desktop/";
-    /// <summary>The page with the downloads, opened where an update can't install itself (Linux).</summary>
+    /// <summary>The page with the downloads, opened where an update can't install itself.</summary>
     internal const string DownloadPage = "https://holynotch.elifox.ch";
+    static readonly UnixFileMode LinuxExecutableMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+        | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+        | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
     static readonly Regex Sha256Hex = new(@"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
     internal const long MaxDownloadBytes = 256L * 1024 * 1024;
     internal const long MaxExecutableBytes = 512L * 1024 * 1024;
@@ -82,10 +88,15 @@ internal sealed class UpdateService : IDisposable
     }
 
     /// <summary>
-    /// latest.json on HolyNotch's server: {"version":"2.4.1","file":"HolyNotch-2.4.1-win-x64.zip","size":…,"sha256":"…"}.
-    /// The file must be exactly the zip name for that version, next to latest.json: the server can't send the app elsewhere.
+    /// latest.json on HolyNotch's server:
+    /// Windows: {"version":"2.4.1","file":"HolyNotch-2.4.1-win-x64.zip","size":…,"sha256":"…"}.
+    /// Linux: {"version":"2.4.1",…,"linux":{"file":"HolyNotch-2.4.1-linux-x64.tar.gz","size":…,"sha256":"…"}}.
+    /// The file must be exactly the archive name for that version, next to latest.json: the server can't send the app elsewhere.
     /// </summary>
-    internal async Task<UpdateRelease?> CheckServerAsync(Version currentVersion, CancellationToken ct)
+    internal Task<UpdateRelease?> CheckServerAsync(Version currentVersion, CancellationToken ct)
+        => CheckServerAsync(currentVersion, OperatingSystem.IsLinux(), ct);
+
+    internal async Task<UpdateRelease?> CheckServerAsync(Version currentVersion, bool linux, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
@@ -102,12 +113,18 @@ internal sealed class UpdateService : IDisposable
         if (!TryVersion(tag, out var version)) throw new InvalidDataException("The update server named no valid version.");
         tag = "v" + tag!.TrimStart('v');
         if (Normalize(version!) <= Normalize(currentVersion)) return null;
-        string name = AssetName(tag);
-        if (Text(root, "file") != name) throw new InvalidDataException("The update server's file does not belong to HolyNotch.");
-        if (!root.TryGetProperty("size", out var sizeValue) || sizeValue.ValueKind != JsonValueKind.Number
+        string name = AssetName(tag, linux);
+        JsonElement artifact = root;
+        if (linux)
+        {
+            if (!root.TryGetProperty("linux", out artifact) || artifact.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("The update server did not advertise a Linux download.");
+        }
+        if (Text(artifact, "file") != name) throw new InvalidDataException("The update server's file does not belong to HolyNotch.");
+        if (!artifact.TryGetProperty("size", out var sizeValue) || sizeValue.ValueKind != JsonValueKind.Number
             || !sizeValue.TryGetInt64(out long size) || size <= 0 || size > MaxDownloadBytes)
             throw new InvalidDataException("The update download is missing or too large.");
-        string sha = Text(root, "sha256") ?? "";
+        string sha = Text(artifact, "sha256") ?? "";
         if (!Sha256Hex.IsMatch(sha)) throw new InvalidDataException("The update download has no SHA-256 checksum.");
         return new UpdateRelease(version!, tag, new Uri(DownloadPage), new Uri(ServerBase + name), size, sha.ToLowerInvariant());
     }
@@ -159,20 +176,24 @@ internal sealed class UpdateService : IDisposable
             throw new IOException("Refusing to stage updates in a symlinked directory.");
         string operationDirectory = Path.Combine(root, Guid.NewGuid().ToString("N"));
         SecurityGuards.EnsurePrivateDirectory(operationDirectory);
-        string zipPath = Path.Combine(operationDirectory, "download.zip");
-        string exePath = Path.Combine(operationDirectory, "HolyNotch.exe");
+        bool isTarGz = release.DownloadUrl.AbsolutePath.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase);
+        string archivePath = Path.Combine(operationDirectory, isTarGz ? "download.tar.gz" : "download.zip");
+        string exePath = Path.Combine(operationDirectory, isTarGz ? "HolyNotch" : "HolyNotch.exe");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(15));
         var token = timeout.Token;
         try
         {
             progress?.Report(0);
-            using var response = await SecurityGuards.SendWithGitHubRedirectsAsync(_http, DownloadRequest, release.DownloadUrl, token).ConfigureAwait(false);
+            bool fromOwnServer = release.DownloadUrl.AbsoluteUri.StartsWith(ServerBase, StringComparison.Ordinal);
+            using HttpResponseMessage response = fromOwnServer
+                ? await SendServerDownloadAsync(release.DownloadUrl, token).ConfigureAwait(false)
+                : await SecurityGuards.SendWithGitHubRedirectsAsync(_http, DownloadRequest, release.DownloadUrl, token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength is { } length && length != release.Size)
                 throw new InvalidDataException("The release download size changed. Check for updates again.");
             await using (var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false))
-            await using (var output = SecurityGuards.OpenNewPrivateFile(zipPath, useAsync: true))
+            await using (var output = SecurityGuards.OpenNewPrivateFile(archivePath, useAsync: true))
             using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
                 var buffer = new byte[64 * 1024];
@@ -192,17 +213,28 @@ internal sealed class UpdateService : IDisposable
                 if (!CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(release.Sha256)))
                     throw new InvalidDataException("The release checksum did not match. The installed app has not been changed.");
             }
-            using (var archive = ZipFile.OpenRead(zipPath))
+            if (isTarGz)
             {
-                var executable = FindExecutable(archive);
-                await using var input = executable.Open();
-                await using var output = SecurityGuards.OpenNewPrivateFile(exePath, useAsync: true);
-                long extracted = await CopyBoundedAsync(input, output, MaxExecutableBytes, token).ConfigureAwait(false);
-                if (extracted != executable.Length) throw new InvalidDataException("The update archive is incomplete.");
+                await ExtractTarGzAsync(archivePath, exePath, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                ValidateLinuxExecutable(exePath);
+                if (OperatingSystem.IsLinux())
+                    File.SetUnixFileMode(exePath, LinuxExecutableMode);
             }
-            token.ThrowIfCancellationRequested();
-            ValidateExecutable(exePath, release.Version);
-            File.Delete(zipPath);
+            else
+            {
+                using (var archive = ZipFile.OpenRead(archivePath))
+                {
+                    var executable = FindExecutable(archive);
+                    await using var input = executable.Open();
+                    await using var output = SecurityGuards.OpenNewPrivateFile(exePath, useAsync: true);
+                    long extracted = await CopyBoundedAsync(input, output, MaxExecutableBytes, token).ConfigureAwait(false);
+                    if (extracted != executable.Length) throw new InvalidDataException("The update archive is incomplete.");
+                }
+                token.ThrowIfCancellationRequested();
+                ValidateExecutable(exePath, release.Version);
+            }
+            File.Delete(archivePath);
             progress?.Report(100);
             return exePath;
         }
@@ -221,6 +253,18 @@ internal sealed class UpdateService : IDisposable
         request.Headers.Accept.ParseAdd("application/vnd.github+json");
         request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
         return request;
+    }
+
+    async Task<HttpResponseMessage> SendServerDownloadAsync(Uri uri, CancellationToken ct)
+    {
+        using var request = DownloadRequest(uri);
+        var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if ((int)response.StatusCode is >= 300 and < 400)
+        {
+            response.Dispose();
+            throw new InvalidDataException("Blocked redirect from the update server.");
+        }
+        return response;
     }
 
     static HttpRequestMessage DownloadRequest(Uri uri)
@@ -329,6 +373,66 @@ internal sealed class UpdateService : IDisposable
         return executable ?? throw new InvalidDataException("The update archive does not contain HolyNotch.exe.");
     }
 
+    internal static async Task ExtractTarGzAsync(string tarGzPath, string exePath, CancellationToken ct)
+    {
+        await using var file = File.OpenRead(tarGzPath);
+        await using var gzip = new GZipStream(file, CompressionMode.Decompress);
+        await using var tar = new TarReader(gzip);
+        int entries = 0;
+        bool foundExecutable = false;
+        while (await tar.GetNextEntryAsync(copyData: false, cancellationToken: ct).ConfigureAwait(false) is { } entry)
+        {
+            entries++;
+            if (entries > 20)
+                throw new InvalidDataException("The update archive contains too many files.");
+
+            string rawName = entry.Name;
+            string name = rawName.StartsWith("./", StringComparison.Ordinal) ? rawName[2..] : rawName;
+            if (entry.EntryType == TarEntryType.Directory && (name.Length == 0 || name == "."))
+                continue;
+            if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
+                throw new InvalidDataException("The update archive contains an unsupported entry type.");
+            if (name.Length == 0 || name.Contains('/') || name.Contains('\\') || name.Contains(':') || name.Contains('\0') || name is "." or "..")
+                throw new InvalidDataException("The update archive contains an unsafe path.");
+
+            if (name == "HolyNotch")
+            {
+                if (foundExecutable || entry.Length <= 0 || entry.Length > MaxExecutableBytes)
+                    throw new InvalidDataException("The update archive has an invalid executable.");
+                if (entry.DataStream == null)
+                    throw new InvalidDataException("The update archive is incomplete.");
+                await using var output = SecurityGuards.OpenNewPrivateFile(exePath, useAsync: true);
+                long extracted = await CopyBoundedAsync(entry.DataStream, output, MaxExecutableBytes, ct).ConfigureAwait(false);
+                if (extracted != entry.Length)
+                    throw new InvalidDataException("The update archive is incomplete.");
+                foundExecutable = true;
+            }
+            else
+            {
+                string extension = Path.GetExtension(name);
+                if ((!extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+                    && !extension.Equals(".md", StringComparison.OrdinalIgnoreCase)
+                    && name != "LICENSE") || entry.Length < 0 || entry.Length > 16 * 1024 * 1024)
+                    throw new InvalidDataException("This release needs more than one executable and cannot be installed automatically.");
+            }
+        }
+        if (!foundExecutable)
+            throw new InvalidDataException("The update archive does not contain HolyNotch.");
+    }
+
+    internal static void ValidateLinuxExecutable(string path)
+    {
+        using var input = File.OpenRead(path);
+        Span<byte> header = stackalloc byte[20];
+        int read = input.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+        if (read < 20
+            || header[0] != 0x7F || header[1] != (byte)'E' || header[2] != (byte)'L' || header[3] != (byte)'F'
+            || header[4] != 2 // ELFCLASS64
+            || header[5] != 1 // ELFDATA2LSB
+            || BinaryPrimitives.ReadUInt16LittleEndian(header[18..20]) != 0x3E) // EM_X86_64
+            throw new InvalidDataException("The update is not a Linux x64 executable.");
+    }
+
     internal static void ValidateExecutable(string path, Version expectedVersion)
     {
         using var input = File.OpenRead(path);
@@ -350,7 +454,11 @@ internal sealed class UpdateService : IDisposable
     }
 
     static Version Normalize(Version version) => new(version.Major, version.Minor, Math.Max(version.Build, 0), Math.Max(version.Revision, 0));
-    internal static string AssetName(string tag) => $"HolyNotch-{tag.TrimStart('v')}-win-x64.zip";
+    internal static string AssetName(string tag) => AssetName(tag, OperatingSystem.IsLinux());
+    internal static string AssetName(string tag, bool linux)
+        => linux
+            ? $"HolyNotch-{tag.TrimStart('v')}-linux-x64.tar.gz"
+            : $"HolyNotch-{tag.TrimStart('v')}-win-x64.zip";
     static bool Flag(JsonElement item, string name) => item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
     static string? Text(JsonElement item, string name) => item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 

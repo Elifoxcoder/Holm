@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.10.3 – 2026-12-20
+
+### Added
+
+- **True atomic Linux x64 self-update:** HolyNotch on Linux x64 now downloads and verifies `.tar.gz` releases (`latest.json` `linux` entry or GitHub Releases fallback), safely extracts and validates the 64-bit x86_64 ELF executable (rejecting symlinks, path traversal, extra executables, and >20 entries), atomically replaces the running single-file binary via same-directory staging + `File.Move`, sets mode `0755`, and relaunches detached via `/bin/sh` with `ArgumentList`.
+
+### Fixed
+
+- **Desktop updater direct VPS download:** `UpdateService.DownloadAsync()` now downloads verified `ServerBase` releases directly (blocking redirects) instead of routing them through the GitHub-only redirect helper, while keeping GitHub fallback downloads on `SendWithGitHubRedirectsAsync`.
+- **Desktop lyrics top-clipping (`AppleLyricsView`):** increased card height from `142` to `164` px, shifted focal ratio to `0.48`, tightened the top/bottom edge fade mask, clamped multi-row active lines to stay at least 16 px below the top edge, and faded inactive lines cleanly as they approach the top clip boundary.
+- **VPS SMTP email reset verification:** unblocked SMTP email-code password reset verification on the HolyNotch server.
+
 ## 2.10.2 – 2026-12-20
 
 ### Added
