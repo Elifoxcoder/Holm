@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.10.2 – 2026-12-20
+
+### Added
+
+- **8-character minimum password, Recovery-Code reset, SMTP email-code reset & in-account password change (Server, Desktop, Android):** lowered minimum password length to 8 characters everywhere, added cryptographic Recovery Codes (`HN-REC-...`, PBKDF2-HMAC-SHA256 200k + HKDF-Expand + AES-256-GCM wrapped vault key) that reset passwords while preserving encrypted cloud data, added zero-dependency TLS/STARTTLS SMTP 6-digit email-code reset fallback (15-minute expiry, 5-attempt lockout, resets cloud sync data), and added inline password change + new recovery code actions while signed in.
+- **Real word/syllable-synced desktop lyrics APIs:** added a 3-tier waterfall preferring **LyricsPlus** (word/syllable timestamps), **Better Lyrics TTML** (safe DTD-prohibited XML parsing preserving syllable spacing and skipping `x-bg` background vocals), and **LRCLIB** (Enhanced LRC `<mm:ss.xx>` word timestamps or line-synced fallback). Standard line-only lyrics never use fake word-by-word interpolation.
+- **Apple Music-style 60 FPS desktop lyrics renderer (`AppleLyricsView`):** custom `DrawingContext` view inside a fixed 142 px card with smooth feathered syllable gradient sweeps, subtle active vertical lift and luminous bloom, indivisible word-cluster wrapping, smooth spring scrolling and scale/opacity transitions, pulsing intro and instrumental-gap dots (`• • •`), soft top/bottom edge fade masks, click-to-seek, and zero idle CPU when paused, hidden, or detached.
+
+### Fixed
+
+- **Desktop updater fallback:** `UpdateService.CheckAsync()` now falls back to GitHub Releases whenever the HolyNotch update server lags behind (`version <= currentVersion`) as well as when unreachable or invalid.
+- **Sync workflow hardening:** `holynotch-sync.yml` switched to manual dispatch only (`schedule:` removed) and safely skips issue creation/commenting when Issues are disabled on the repository.
+- **Desktop (Linux): MPRIS Position accuracy:** `LinuxMediaPlatform.ReadAsync()` now explicitly queries `Position` when omitted or zero during active playback so word-synced lyrics stay locked to the track.
+- **Mobile: cover-art lag (always one song behind):** Android `NotchListener` now always verifies `EXTRA_TITLE` before using notification artwork and tracks URI/digest/source updates for late or refreshed covers, while Dart `_media()` detects track changes before updating `_artKey`, clears stale covers immediately, and guards async color extraction against races.
+
 ## 2.10.1 – 2026-12-20
 
 ### Added

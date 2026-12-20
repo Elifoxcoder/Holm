@@ -21,7 +21,7 @@ internal sealed class AccountPage : HubView
 {
     /// <summary>The page it's on: the profile page (SettingsWindow's ProfileKey), under the profile.</summary>
     public const string Key = "profile";
-    public const int MinPassword = 10;
+    public const int MinPassword = AccountKeys.MinPassword;
 
     /// <summary>Shown before anyone signs up: what the account keeps, where, and who can read it.</summary>
     public const string Privacy =
@@ -35,8 +35,11 @@ internal sealed class AccountPage : HubView
         "Stays on this computer: notes, reminders, the shelf, chats, files, where the notch sits and on which display, the weather " +
         "place and your AI app.\n\n" +
         "Where: HolyNotch's own server (" + HolyNotchServer.Host + "), not Google and not Holm's servers.\n\n" +
-        "You can delete the account and everything in it here at any time. A forgotten password can't be reset: the account's data " +
-        "is then lost, each computer keeps its own.";
+        "You can delete the account and everything in it here at any time. You get a recovery code to reset a forgotten password " +
+        "without losing your encrypted data. If you lose both, an email reset code lets you set a new password (cloud data resets " +
+        "while each computer keeps its own copy).";
+
+    enum ResetMode { None, Recovery, Email }
 
     readonly AccountService? _account;
     readonly AppSettings _settings;
@@ -44,7 +47,11 @@ internal sealed class AccountPage : HubView
     readonly Border _host = new();
     CancellationTokenSource? _busy;
     bool _createMode;
+    ResetMode _resetMode;
+    bool _resetEmailSent;
+    bool _changePwOpen;
     string _draftEmail = "";
+    string? _signedInNotice;
 
     /// <param name="account">Null when this build has no account service.</param>
     /// <param name="settings">Remembers whether the sign-in card was closed with its cross.</param>
@@ -75,10 +82,13 @@ internal sealed class AccountPage : HubView
         else if (_account.SignedIn)
         {
             _draftEmail = "";
+            _resetMode = ResetMode.None;
+            _resetEmailSent = false;
             SignedIn(content, _account);
         }
         // The first-start offer always shows the whole form; its cross is "Not now".
         else if (_settings.AccountHidden && _notNow == null) Hidden(content);
+        else if (_resetMode != ResetMode.None) PasswordReset(content, _account);
         else SignedOut(content, _account);
         _host.Child = content;
     }
@@ -147,72 +157,29 @@ internal sealed class AccountPage : HubView
         email.Text = _draftEmail;
         email.TextChanged += (_, _) => _draftEmail = email.Text ?? "";
 
-        var (passwordWrap, password) = PasswordField(L10n.T(_createMode ? "Password (at least 10 characters)" : "Password"));
+        var (passwordWrap, password) = PasswordField(L10n.T(_createMode ? "Password (at least 8 characters)" : "Password"));
         form.Children.Add(email);
         form.Children.Add(passwordWrap);
 
         TextBox? repeat = null;
         CheckBox? agree = null;
-        TextBlock? lengthHint = null;
-        TextBlock? mismatchHint = null;
 
         if (_createMode)
         {
-            lengthHint = new TextBlock { Text = L10n.T("At least 10 characters"), FontSize = 11.5, Foreground = HubTheme.Dim, Margin = new Thickness(4, -4, 0, 0) };
+            var lengthHint = new TextBlock { Text = L10n.T("At least 8 characters"), FontSize = 11.5, Foreground = HubTheme.Dim, Margin = new Thickness(4, -4, 0, 0) };
             form.Children.Add(lengthHint);
 
             var (repeatWrap, repeatBox) = PasswordField(L10n.T("Confirm password"));
             repeat = repeatBox;
             form.Children.Add(repeatWrap);
 
-            mismatchHint = new TextBlock { FontSize = 11.5, IsVisible = false, Margin = new Thickness(4, -4, 0, 0) };
+            var mismatchHint = new TextBlock { FontSize = 11.5, IsVisible = false, Margin = new Thickness(4, -4, 0, 0) };
             form.Children.Add(mismatchHint);
 
             agree = new CheckBox { Content = L10n.T("I have read what the account keeps (below) and agree"), Foreground = Look.Ink };
             form.Children.Add(agree);
 
-            void UpdateCreateHints()
-            {
-                string pass = password.Text ?? "";
-                string conf = repeat.Text ?? "";
-                if (pass.Length == 0)
-                {
-                    lengthHint.Text = L10n.T("At least 10 characters");
-                    lengthHint.Foreground = HubTheme.Dim;
-                }
-                else if (pass.Length < MinPassword)
-                {
-                    lengthHint.Text = L10n.Format("{0} of {1} characters", pass.Length, MinPassword);
-                    lengthHint.Foreground = HubTheme.Gold;
-                }
-                else
-                {
-                    lengthHint.Text = L10n.T("Password length looks good");
-                    lengthHint.Foreground = HubTheme.Green;
-                }
-
-                if (conf.Length == 0)
-                {
-                    mismatchHint.IsVisible = false;
-                }
-                else if (conf != pass)
-                {
-                    mismatchHint.Text = L10n.T("Passwords do not match.");
-                    mismatchHint.Foreground = HubTheme.Red;
-                    mismatchHint.IsVisible = true;
-                }
-                else if (pass.Length >= MinPassword)
-                {
-                    mismatchHint.Text = L10n.T("Passwords match");
-                    mismatchHint.Foreground = HubTheme.Green;
-                    mismatchHint.IsVisible = true;
-                }
-                else
-                {
-                    mismatchHint.IsVisible = false;
-                }
-            }
-
+            void UpdateCreateHints() => UpdatePasswordHints(password.Text ?? "", repeat.Text ?? "", lengthHint, mismatchHint);
             password.TextChanged += (_, _) => UpdateCreateHints();
             repeat.TextChanged += (_, _) => UpdateCreateHints();
         }
@@ -237,6 +204,14 @@ internal sealed class AccountPage : HubView
         quickSwitch.Click += (_, _) => SwitchMode(!_createMode);
         actions.Children.Add(quickSwitch);
 
+        if (!_createMode)
+        {
+            var forgot = HubTheme.Action(L10n.T("Forgot password?"));
+            forgot.Margin = new Thickness(0, 0, 10, 6);
+            forgot.Click += (_, _) => { _resetMode = ResetMode.Recovery; _resetEmailSent = false; Render(); };
+            actions.Children.Add(forgot);
+        }
+
         if (_notNow != null)
         {
             var later = HubTheme.Action(L10n.T("Not now"));
@@ -256,7 +231,7 @@ internal sealed class AccountPage : HubView
                      L10n.T("Encrypted on this computer first: the server can't read it"),
                      L10n.T("Stored on HolyNotch's own server; it sees your email address"),
                      L10n.T("Notes, reminders, chats and files stay on each computer"),
-                     L10n.T("A forgotten password can't be reset"),
+                     L10n.T("Reset a forgotten password with your recovery code or email"),
                  })
             about.Children.Add(Words("•  " + line, dim: false));
         var whole = Words(L10n.T(Privacy), dim: false);
@@ -428,10 +403,232 @@ internal sealed class AccountPage : HubView
         return (panel, box);
     }
 
+    // ───────────── Password reset (Recovery code / Email code) ─────────────
+
+    void PasswordReset(StackPanel content, AccountService account)
+    {
+        var form = new StackPanel { Spacing = 10 };
+        var heading = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        heading.Children.Add(new TextBlock { Text = L10n.T("Reset password"), FontSize = 17, FontWeight = FontWeight.SemiBold });
+        var back = HubTheme.Action(L10n.T("Back"));
+        back.Click += (_, _) => { _resetMode = ResetMode.None; _resetEmailSent = false; Render(); };
+        Grid.SetColumn(back, 1);
+        heading.Children.Add(back);
+        form.Children.Add(heading);
+
+        var switcher = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 4 };
+        var recBtn = SegmentButton(L10n.T("Recovery code"), _resetMode == ResetMode.Recovery, () =>
+        {
+            if (_resetMode == ResetMode.Recovery) return;
+            _resetMode = ResetMode.Recovery;
+            Render();
+        });
+        var emailBtn = SegmentButton(L10n.T("Email code"), _resetMode == ResetMode.Email, () =>
+        {
+            if (_resetMode == ResetMode.Email) return;
+            _resetMode = ResetMode.Email;
+            Render();
+        });
+        Grid.SetColumn(emailBtn, 1);
+        switcher.Children.Add(recBtn);
+        switcher.Children.Add(emailBtn);
+        form.Children.Add(new Border
+        {
+            Background = Look.Aero ? HubTheme.Line : Look.InkA(0x14),
+            CornerRadius = new CornerRadius(Look.Prism ? 16 : HubTheme.Round(9)),
+            Padding = new Thickness(3),
+            Child = switcher,
+        });
+
+        var email = HubTheme.Field(L10n.T("Email"));
+        email.Text = _draftEmail;
+        email.TextChanged += (_, _) => _draftEmail = email.Text ?? "";
+        form.Children.Add(email);
+
+        var message = Words("", dim: true);
+        message.IsVisible = false;
+        void Say(string text, bool problem)
+        {
+            message.Text = text;
+            message.Foreground = problem ? HubTheme.Red : HubTheme.Dim;
+            message.IsVisible = text.Length > 0;
+        }
+
+        if (_resetMode == ResetMode.Recovery)
+        {
+            form.Children.Add(Words(L10n.T("Enter your recovery code to set a new password and keep all your synced data."), dim: true));
+            var recField = HubTheme.Field("HN-REC-XXXX-XXXX-XXXX-XXXX-XXXX");
+            form.Children.Add(recField);
+
+            var (newPwWrap, newPw) = PasswordField(L10n.T("New password (at least 8 characters)"));
+            var lengthHint = new TextBlock { Text = L10n.T("At least 8 characters"), FontSize = 11.5, Foreground = HubTheme.Dim, Margin = new Thickness(4, -4, 0, 0) };
+            var (confirmWrap, confirmPw) = PasswordField(L10n.T("Confirm new password"));
+            var mismatchHint = new TextBlock { FontSize = 11.5, IsVisible = false, Margin = new Thickness(4, -4, 0, 0) };
+            void UpdateHints() => UpdatePasswordHints(newPw.Text ?? "", confirmPw.Text ?? "", lengthHint, mismatchHint);
+            newPw.TextChanged += (_, _) => UpdateHints();
+            confirmPw.TextChanged += (_, _) => UpdateHints();
+
+            form.Children.Add(newPwWrap);
+            form.Children.Add(lengthHint);
+            form.Children.Add(confirmWrap);
+            form.Children.Add(mismatchHint);
+            form.Children.Add(message);
+
+            var submit = HubTheme.Action(L10n.T("Reset password"), primary: true);
+            submit.HorizontalAlignment = HorizontalAlignment.Left;
+            submit.Click += async (_, _) =>
+            {
+                string mail = email.Text?.Trim() ?? "", code = recField.Text?.Trim() ?? "", pass = newPw.Text ?? "";
+                if (!mail.Contains('@') || mail.Length < 5) { Say(L10n.T("Type your email address."), true); return; }
+                if (!RecoveryCode.TryNormalize(code, out _)) { Say(L10n.T("That recovery code isn't valid."), true); return; }
+                if (pass.Length < MinPassword) { Say(L10n.Format("The password needs at least {0} characters.", MinPassword), true); return; }
+                if (pass != (confirmPw.Text ?? "")) { Say(L10n.T("The two passwords aren't the same."), true); return; }
+                _busy?.Cancel();
+                var cts = _busy = new CancellationTokenSource();
+                submit.IsEnabled = false;
+                Say(L10n.T("Resetting your password…"), false);
+                try
+                {
+                    await account.ResetWithRecoveryAsync(mail, code, pass, cts.Token);
+                }
+                catch (AccountException ex) { Say(ex.Message, true); }
+                catch (OperationCanceledException) { }
+                finally { submit.IsEnabled = true; }
+            };
+            form.Children.Add(submit);
+        }
+        else
+        {
+            var note = Words(L10n.T("Email reset sets a new password and clears cloud-synced data. Local data on this computer stays and re-syncs."), dim: false);
+            note.Foreground = HubTheme.Gold;
+            form.Children.Add(note);
+
+            if (!_resetEmailSent)
+            {
+                form.Children.Add(message);
+                var sendBtn = HubTheme.Action(L10n.T("Send reset code"), primary: true);
+                sendBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                sendBtn.Click += async (_, _) =>
+                {
+                    string mail = email.Text?.Trim() ?? "";
+                    if (!mail.Contains('@') || mail.Length < 5) { Say(L10n.T("Type your email address."), true); return; }
+                    _busy?.Cancel();
+                    var cts = _busy = new CancellationTokenSource();
+                    sendBtn.IsEnabled = false;
+                    Say(L10n.T("Sending reset code…"), false);
+                    try
+                    {
+                        await account.SendPasswordResetAsync(mail, cts.Token);
+                        _resetEmailSent = true;
+                        Render();
+                    }
+                    catch (AccountException ex) { Say(ex.Message, true); }
+                    catch (OperationCanceledException) { }
+                    finally { sendBtn.IsEnabled = true; }
+                };
+                form.Children.Add(sendBtn);
+            }
+            else
+            {
+                form.Children.Add(Words(L10n.T("If an account exists for this email, a 6-digit code was sent."), dim: true));
+                var codeField = HubTheme.Field(L10n.T("6-digit code"));
+                codeField.MaxLength = 6;
+                var (newPwWrap, newPw) = PasswordField(L10n.T("New password (at least 8 characters)"));
+                var lengthHint = new TextBlock { Text = L10n.T("At least 8 characters"), FontSize = 11.5, Foreground = HubTheme.Dim, Margin = new Thickness(4, -4, 0, 0) };
+                var (confirmWrap, confirmPw) = PasswordField(L10n.T("Confirm new password"));
+                var mismatchHint = new TextBlock { FontSize = 11.5, IsVisible = false, Margin = new Thickness(4, -4, 0, 0) };
+                void UpdateHints() => UpdatePasswordHints(newPw.Text ?? "", confirmPw.Text ?? "", lengthHint, mismatchHint);
+                newPw.TextChanged += (_, _) => UpdateHints();
+                confirmPw.TextChanged += (_, _) => UpdateHints();
+
+                form.Children.Add(codeField);
+                form.Children.Add(newPwWrap);
+                form.Children.Add(lengthHint);
+                form.Children.Add(confirmWrap);
+                form.Children.Add(mismatchHint);
+                form.Children.Add(message);
+
+                var actions = new WrapPanel { Orientation = Orientation.Horizontal };
+                var submit = HubTheme.Action(L10n.T("Reset password"), primary: true);
+                submit.Margin = new Thickness(0, 0, 10, 4);
+                var resend = HubTheme.Action(L10n.T("Send another code"));
+                resend.Margin = new Thickness(0, 0, 0, 4);
+                resend.Click += (_, _) => { _resetEmailSent = false; Render(); };
+                submit.Click += async (_, _) =>
+                {
+                    string mail = email.Text?.Trim() ?? "", code = codeField.Text?.Trim() ?? "", pass = newPw.Text ?? "";
+                    if (!mail.Contains('@') || mail.Length < 5) { Say(L10n.T("Type your email address."), true); return; }
+                    if (code.Length != 6) { Say(L10n.T("Enter the 6-digit code from your email."), true); return; }
+                    if (pass.Length < MinPassword) { Say(L10n.Format("The password needs at least {0} characters.", MinPassword), true); return; }
+                    if (pass != (confirmPw.Text ?? "")) { Say(L10n.T("The two passwords aren't the same."), true); return; }
+                    _busy?.Cancel();
+                    var cts = _busy = new CancellationTokenSource();
+                    submit.IsEnabled = resend.IsEnabled = false;
+                    Say(L10n.T("Resetting your password…"), false);
+                    try
+                    {
+                        await account.ResetWithEmailCodeAsync(mail, code, pass, cts.Token);
+                    }
+                    catch (AccountException ex) { Say(ex.Message, true); }
+                    catch (OperationCanceledException) { }
+                    finally { submit.IsEnabled = resend.IsEnabled = true; }
+                };
+                actions.Children.Add(submit);
+                actions.Children.Add(resend);
+                form.Children.Add(actions);
+            }
+        }
+
+        content.Children.Add(Card(form));
+    }
+
+    static void UpdatePasswordHints(string pass, string conf, TextBlock lengthHint, TextBlock mismatchHint)
+    {
+        if (pass.Length == 0)
+        {
+            lengthHint.Text = L10n.T("At least 8 characters");
+            lengthHint.Foreground = HubTheme.Dim;
+        }
+        else if (pass.Length < MinPassword)
+        {
+            lengthHint.Text = L10n.Format("{0} of {1} characters", pass.Length, MinPassword);
+            lengthHint.Foreground = HubTheme.Gold;
+        }
+        else
+        {
+            lengthHint.Text = L10n.T("Password length looks good");
+            lengthHint.Foreground = HubTheme.Green;
+        }
+
+        if (conf.Length == 0)
+        {
+            mismatchHint.IsVisible = false;
+        }
+        else if (conf != pass)
+        {
+            mismatchHint.Text = L10n.T("Passwords do not match.");
+            mismatchHint.Foreground = HubTheme.Red;
+            mismatchHint.IsVisible = true;
+        }
+        else if (pass.Length >= MinPassword)
+        {
+            mismatchHint.Text = L10n.T("Passwords match");
+            mismatchHint.Foreground = HubTheme.Green;
+            mismatchHint.IsVisible = true;
+        }
+        else
+        {
+            mismatchHint.IsVisible = false;
+        }
+    }
+
     // ───────────── Signed in ─────────────
 
     void SignedIn(StackPanel content, AccountService account)
     {
+        if (account.PendingRecoveryCode is { } recCode)
+            content.Children.Add(RecoveryCodeBanner(account, recCode));
+
         var top = new StackPanel { Spacing = 6 };
         top.Children.Add(new TextBlock { Text = account.Email ?? L10n.T("Signed in"), FontSize = 17, FontWeight = FontWeight.SemiBold });
         string state = account.Syncing ? L10n.T("Syncing…")
@@ -441,6 +638,12 @@ internal sealed class AccountPage : HubView
         var status = Words(state, dim: account.Problem == null);
         if (account.Problem != null) status.Foreground = HubTheme.Red;
         top.Children.Add(status);
+        if (_signedInNotice != null)
+        {
+            var notice = Words(_signedInNotice, dim: false);
+            notice.Foreground = HubTheme.Green;
+            top.Children.Add(notice);
+        }
         top.Children.Add(Words(L10n.T("Syncs settings, profile, friends and achievements. Data is encrypted before upload."), dim: true));
 
         var actions = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
@@ -448,6 +651,14 @@ internal sealed class AccountPage : HubView
         sync.Margin = new Thickness(0, 0, 10, 4);
         sync.IsEnabled = !account.Syncing;
         sync.Click += async (_, _) => await account.SyncAsync(CancellationToken.None);
+        var changePw = HubTheme.Action(L10n.T("Change password"));
+        changePw.Margin = new Thickness(0, 0, 10, 4);
+        changePw.Click += (_, _) => { _signedInNotice = null; _changePwOpen = !_changePwOpen; Render(); };
+        var newRec = HubTheme.Action(L10n.T("New recovery code"));
+        newRec.Margin = new Thickness(0, 0, 10, 4);
+        newRec.Click += (_, _) => Ask(L10n.T("Create a new recovery code?"),
+            L10n.T("Replaces your previous recovery code. Save the new one somewhere safe."),
+            (L10n.T("Cancel"), () => { }), (L10n.T("Generate"), () => _ = NewRecoveryAsync(account)));
         var signOut = HubTheme.Action(L10n.T("Sign out"));
         signOut.Margin = new Thickness(0, 0, 10, 4);
         signOut.Click += (_, _) => Ask(L10n.T("Sign out?"),
@@ -460,10 +671,15 @@ internal sealed class AccountPage : HubView
             L10n.T("Permanently deletes the account. Each device keeps its local data."),
             (L10n.T("Cancel"), () => { }), (L10n.T("Delete"), () => _ = DeleteAsync(account)));
         actions.Children.Add(sync);
+        actions.Children.Add(changePw);
+        actions.Children.Add(newRec);
         actions.Children.Add(signOut);
         actions.Children.Add(delete);
         top.Children.Add(actions);
         content.Children.Add(Card(top));
+
+        if (_changePwOpen)
+            content.Children.Add(ChangePasswordCard(account));
 
         var what = new StackPanel { Spacing = 4 };
         what.Children.Add(PrivacyHeading());
@@ -477,6 +693,132 @@ internal sealed class AccountPage : HubView
             what.Children.Add(Words("•  " + line, dim: false));
         what.Children.Add(Words(L10n.T("Notes, reminders, the shelf, chats and files stay on each computer."), dim: false));
         content.Children.Add(Card(what));
+    }
+
+    Border RecoveryCodeBanner(AccountService account, string recCode)
+    {
+        var panel = new StackPanel { Spacing = 8 };
+        var title = new TextBlock { Text = L10n.T("Save your recovery code"), FontSize = 15, FontWeight = FontWeight.SemiBold, Foreground = HubTheme.Gold };
+        panel.Children.Add(title);
+        panel.Children.Add(Words(L10n.T("Keep this code somewhere safe. It lets you reset a forgotten password without losing your synced data. It won't be shown again."), dim: false));
+
+        var codeBox = new TextBox
+        {
+            Text = recCode,
+            IsReadOnly = true,
+            FontFamily = new FontFamily("Consolas, Cascadia Mono, monospace"),
+            FontSize = 14,
+            FontWeight = FontWeight.SemiBold,
+            Padding = new Thickness(12, 8),
+            CornerRadius = new CornerRadius(HubTheme.Round(8)),
+            Background = HubTheme.Raised,
+            BorderBrush = HubTheme.Gold,
+            BorderThickness = new Thickness(1),
+            Foreground = Look.Ink,
+        };
+        panel.Children.Add(codeBox);
+
+        var buttons = new WrapPanel { Orientation = Orientation.Horizontal };
+        var copy = HubTheme.Action(L10n.T("Copy"), primary: true);
+        copy.Margin = new Thickness(0, 0, 10, 4);
+        copy.Click += async (_, _) =>
+        {
+            try
+            {
+                if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+                {
+                    await clipboard.SetTextAsync(recCode);
+                    copy.Content = L10n.T("Copied");
+                }
+            }
+            catch { }
+        };
+        var dismiss = HubTheme.Action(L10n.T("I saved it"));
+        dismiss.Margin = new Thickness(0, 0, 0, 4);
+        dismiss.Click += (_, _) => account.ClearPendingRecoveryCode();
+        buttons.Children.Add(copy);
+        buttons.Children.Add(dismiss);
+        panel.Children.Add(buttons);
+
+        var card = Card(panel);
+        card.BorderBrush = HubTheme.Gold;
+        card.BorderThickness = new Thickness(1.5);
+        return card;
+    }
+
+    Border ChangePasswordCard(AccountService account)
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock { Text = L10n.T("Change password"), FontSize = 15, FontWeight = FontWeight.SemiBold });
+
+        var (curWrap, curPw) = PasswordField(L10n.T("Current password"));
+        var (newWrap, newPw) = PasswordField(L10n.T("New password (at least 8 characters)"));
+        var lengthHint = new TextBlock { Text = L10n.T("At least 8 characters"), FontSize = 11.5, Foreground = HubTheme.Dim, Margin = new Thickness(4, -4, 0, 0) };
+        var (confWrap, confPw) = PasswordField(L10n.T("Confirm new password"));
+        var mismatchHint = new TextBlock { FontSize = 11.5, IsVisible = false, Margin = new Thickness(4, -4, 0, 0) };
+        void UpdateHints() => UpdatePasswordHints(newPw.Text ?? "", confPw.Text ?? "", lengthHint, mismatchHint);
+        newPw.TextChanged += (_, _) => UpdateHints();
+        confPw.TextChanged += (_, _) => UpdateHints();
+
+        var message = Words("", dim: true);
+        message.IsVisible = false;
+        void Say(string text, bool problem)
+        {
+            message.Text = text;
+            message.Foreground = problem ? HubTheme.Red : HubTheme.Dim;
+            message.IsVisible = text.Length > 0;
+        }
+
+        var buttons = new WrapPanel { Orientation = Orientation.Horizontal };
+        var save = HubTheme.Action(L10n.T("Save password"), primary: true);
+        save.Margin = new Thickness(0, 0, 10, 4);
+        var cancel = HubTheme.Action(L10n.T("Cancel"));
+        cancel.Margin = new Thickness(0, 0, 0, 4);
+        cancel.Click += (_, _) => { _changePwOpen = false; Render(); };
+
+        save.Click += async (_, _) =>
+        {
+            string cur = curPw.Text ?? "", pass = newPw.Text ?? "";
+            if (cur.Length == 0) { Say(L10n.T("Type your current password."), true); return; }
+            if (pass.Length < MinPassword) { Say(L10n.Format("The password needs at least {0} characters.", MinPassword), true); return; }
+            if (pass != (confPw.Text ?? "")) { Say(L10n.T("The two passwords aren't the same."), true); return; }
+            _busy?.Cancel();
+            var cts = _busy = new CancellationTokenSource();
+            save.IsEnabled = cancel.IsEnabled = false;
+            Say(L10n.T("Changing password…"), false);
+            try
+            {
+                await account.ChangePasswordAsync(cur, pass, cts.Token);
+                _changePwOpen = false;
+                _signedInNotice = L10n.T("Password updated.");
+                Render();
+            }
+            catch (AccountException ex) { Say(ex.Message, true); }
+            catch (OperationCanceledException) { }
+            finally { save.IsEnabled = cancel.IsEnabled = true; }
+        };
+
+        buttons.Children.Add(save);
+        buttons.Children.Add(cancel);
+
+        panel.Children.Add(curWrap);
+        panel.Children.Add(newWrap);
+        panel.Children.Add(lengthHint);
+        panel.Children.Add(confWrap);
+        panel.Children.Add(mismatchHint);
+        panel.Children.Add(message);
+        panel.Children.Add(buttons);
+        return Card(panel);
+    }
+
+    async Task NewRecoveryAsync(AccountService account)
+    {
+        try
+        {
+            _signedInNotice = null;
+            await account.GenerateRecoveryCodeAsync(CancellationToken.None);
+        }
+        catch (AccountException ex) { Ask(L10n.T("Couldn't create recovery code"), ex.Message, ("OK", () => { })); }
     }
 
     async Task DeleteAsync(AccountService account)

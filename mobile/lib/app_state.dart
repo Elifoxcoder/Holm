@@ -166,6 +166,8 @@ class AppState extends ChangeNotifier {
   bool accountBusy = false;
   String? accountError;
   String? lastAccountErrorCode;
+  /// Freshly generated recovery code shown once in-memory; never persisted to disk.
+  String? pendingRecoveryCode;
   final Map<String, OwnDevice> _devices = {};
   DateTime? _announced;
   bool clipboardSync = false; // send what's copied here when the app opens, copy texts that arrive
@@ -1106,16 +1108,22 @@ class AppState extends ChangeNotifier {
       ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
   }
 
-  /// Creates a new HolyNotch account, wraps a fresh data key in its vault, and signs in. Null when it worked.
+  void clearPendingRecoveryCode() {
+    if (pendingRecoveryCode == null) return;
+    pendingRecoveryCode = null;
+    notifyListeners();
+  }
+
+  /// Creates a new HolyNotch account, wraps a fresh data key in its vault, generates a recovery code, and signs in.
   Future<String?> signUp(String email, String password) async {
     final normalizedEmail = AccountKeys.normalizeEmail(email);
     if (!normalizedEmail.contains('@') || normalizedEmail.length < 5) {
       lastAccountErrorCode = 'INVALID_EMAIL';
       return 'Type your email address.';
     }
-    if (password.length < 10) {
+    if (password.length < AccountKeys.minPassword) {
       lastAccountErrorCode = 'WEAK_PASSWORD';
-      return 'The password needs at least 10 characters.';
+      return 'The password needs at least ${AccountKeys.minPassword} characters.';
     }
     accountBusy = true;
     accountError = null;
@@ -1129,6 +1137,13 @@ class AppState extends ChangeNotifier {
       if (!await Firebase.put('users/${session.uid}', {'vault': wrapped}, session.idToken)) {
         throw const AccountException('The account vault could not be initialized. Try signing in.');
       }
+      try {
+        final code = RecoveryCode.generate();
+        final recKeys = await RecoveryKeys.derive(normalizedEmail, code);
+        final recVault = AccountVault.wrapRecoveryKey(recKeys, session.uid, dataKey);
+        await Firebase.setRecovery(session.idToken, recKeys.recoveryAuth, recVault);
+        pendingRecoveryCode = code;
+      } catch (_) {}
       account = AccountInfo(normalizedEmail, session.uid, session.refreshToken, dataKey);
       announceDevice(force: true);
       unawaited(refreshAccount());
@@ -1138,6 +1153,196 @@ class AppState extends ChangeNotifier {
       return e.message;
     } catch (e) {
       return "Couldn't create account: $e";
+    } finally {
+      accountBusy = false;
+      _changed();
+    }
+  }
+
+  /// Generates and uploads a new recovery code for the signed-in account, replacing the previous one.
+  Future<String?> generateRecoveryCode() async {
+    final info = account;
+    if (info == null) return 'Sign in first.';
+    accountBusy = true;
+    lastAccountErrorCode = null;
+    notifyListeners();
+    try {
+      final session = await Firebase.refresh(info.refreshToken);
+      final code = RecoveryCode.generate();
+      final recKeys = await RecoveryKeys.derive(info.email, code);
+      final recVault = AccountVault.wrapRecoveryKey(recKeys, info.uid, info.dataKey);
+      await Firebase.setRecovery(session.idToken, recKeys.recoveryAuth, recVault);
+      account = AccountInfo(info.email, info.uid, session.refreshToken, info.dataKey);
+      pendingRecoveryCode = code;
+      return null;
+    } on AccountException catch (e) {
+      lastAccountErrorCode = e.code;
+      return e.message;
+    } catch (e) {
+      return "Couldn't generate recovery code: $e";
+    } finally {
+      accountBusy = false;
+      _changed();
+    }
+  }
+
+  /// Changes the password for the signed-in account, re-wrapping the existing data key and keeping cloud data intact.
+  Future<String?> changePassword(String currentPassword, String newPassword) async {
+    final info = account;
+    if (info == null) return 'Sign in first.';
+    if (currentPassword.isEmpty) {
+      lastAccountErrorCode = 'INVALID_PASSWORD';
+      return 'Type your current password.';
+    }
+    if (newPassword.length < AccountKeys.minPassword) {
+      lastAccountErrorCode = 'WEAK_PASSWORD';
+      return 'The password needs at least ${AccountKeys.minPassword} characters.';
+    }
+    accountBusy = true;
+    lastAccountErrorCode = null;
+    notifyListeners();
+    try {
+      final session = await Firebase.refresh(info.refreshToken);
+      final oldKeys = await AccountKeys.derive(info.email, currentPassword);
+      final newKeys = await AccountKeys.derive(info.email, newPassword);
+      final newVault = AccountVault.wrapDataKey(newKeys, info.uid, info.dataKey);
+      final next = await Firebase.changePassword(session.idToken, oldKeys.signInSecret, newKeys.signInSecret, newVault);
+      account = AccountInfo(info.email, info.uid, next.refreshToken, info.dataKey);
+      return null;
+    } on AccountException catch (e) {
+      lastAccountErrorCode = e.code;
+      return e.message;
+    } catch (e) {
+      return "Couldn't change password: $e";
+    } finally {
+      accountBusy = false;
+      _changed();
+    }
+  }
+
+  /// Resets the password using a recovery code, rotating to a fresh recovery code and preserving all cloud sync data.
+  Future<String?> resetWithRecovery(String email, String code, String newPassword) async {
+    final normalizedEmail = AccountKeys.normalizeEmail(email);
+    if (!normalizedEmail.contains('@') || normalizedEmail.length < 5) {
+      lastAccountErrorCode = 'INVALID_EMAIL';
+      return 'Type your email address.';
+    }
+    final normalizedCode = RecoveryCode.tryNormalize(code);
+    if (normalizedCode == null) {
+      lastAccountErrorCode = 'INVALID_RECOVERY_CODE';
+      return 'Type a valid recovery code (HN-REC-…).';
+    }
+    if (newPassword.length < AccountKeys.minPassword) {
+      lastAccountErrorCode = 'WEAK_PASSWORD';
+      return 'The password needs at least ${AccountKeys.minPassword} characters.';
+    }
+    accountBusy = true;
+    accountError = null;
+    lastAccountErrorCode = null;
+    notifyListeners();
+    try {
+      final oldRec = await RecoveryKeys.derive(normalizedEmail, normalizedCode);
+      final lookedUp = await Firebase.getRecoveryVault(normalizedEmail, oldRec.recoveryAuth);
+      final dataKey = AccountVault.unwrapRecoveryKey(oldRec, lookedUp.uid, lookedUp.recoveryVault);
+      final newKeys = await AccountKeys.derive(normalizedEmail, newPassword);
+      final newVault = AccountVault.wrapDataKey(newKeys, lookedUp.uid, dataKey);
+      final nextCode = RecoveryCode.generate();
+      final nextRec = await RecoveryKeys.derive(normalizedEmail, nextCode);
+      final nextRecVault = AccountVault.wrapRecoveryKey(nextRec, lookedUp.uid, dataKey);
+      final session = await Firebase.resetWithRecovery(
+        normalizedEmail,
+        oldRec.recoveryAuth,
+        newKeys.signInSecret,
+        newVault,
+        newRecoveryAuth: nextRec.recoveryAuth,
+        newRecoveryVault: nextRecVault,
+      );
+      final data = await AccountData.fetch(session.uid, session.idToken, dataKey);
+      account = AccountInfo(normalizedEmail, session.uid, session.refreshToken, dataKey);
+      pendingRecoveryCode = nextCode;
+      _apply(data);
+      return null;
+    } on AccountException catch (e) {
+      lastAccountErrorCode = e.code;
+      return e.message;
+    } catch (e) {
+      return "Couldn't reset password: $e";
+    } finally {
+      accountBusy = false;
+      _changed();
+    }
+  }
+
+  /// Requests a 6-digit password reset code via SMTP email fallback.
+  Future<String?> sendPasswordReset(String email) async {
+    final normalizedEmail = AccountKeys.normalizeEmail(email);
+    if (!normalizedEmail.contains('@') || normalizedEmail.length < 5) {
+      lastAccountErrorCode = 'INVALID_EMAIL';
+      return 'Type your email address.';
+    }
+    accountBusy = true;
+    lastAccountErrorCode = null;
+    notifyListeners();
+    try {
+      await Firebase.sendPasswordReset(normalizedEmail);
+      return null;
+    } on AccountException catch (e) {
+      lastAccountErrorCode = e.code;
+      return e.message;
+    } catch (e) {
+      return "Couldn't send reset code: $e";
+    } finally {
+      accountBusy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Resets the password using a 6-digit email code (resets cloud sync data, creates a new vault & recovery code).
+  Future<String?> resetWithEmailCode(String email, String code, String newPassword) async {
+    final normalizedEmail = AccountKeys.normalizeEmail(email);
+    if (!normalizedEmail.contains('@') || normalizedEmail.length < 5) {
+      lastAccountErrorCode = 'INVALID_EMAIL';
+      return 'Type your email address.';
+    }
+    final cleanCode = code.trim();
+    if (!RegExp(r'^\d{6}$').hasMatch(cleanCode)) {
+      lastAccountErrorCode = 'INVALID_RESET_CODE';
+      return 'Type the 6-digit code from the email.';
+    }
+    if (newPassword.length < AccountKeys.minPassword) {
+      lastAccountErrorCode = 'WEAK_PASSWORD';
+      return 'The password needs at least ${AccountKeys.minPassword} characters.';
+    }
+    accountBusy = true;
+    accountError = null;
+    lastAccountErrorCode = null;
+    notifyListeners();
+    try {
+      final newKeys = await AccountKeys.derive(normalizedEmail, newPassword);
+      // Omit vault & recovery fields in the unauthenticated reset call; bind both to returned uid immediately after.
+      final session = await Firebase.resetWithEmailCode(normalizedEmail, cleanCode, newKeys.signInSecret);
+      final dataKey = AccountVault.newDataKey();
+      final newVault = AccountVault.wrapDataKey(newKeys, session.uid, dataKey);
+      final doc = await Firebase.getDocument('users/${session.uid}', session.idToken);
+      if (!await Firebase.put('users/${session.uid}', {'vault': newVault}, session.idToken, updateTime: doc?.updateTime)) {
+        throw const AccountException('The account vault could not be initialized. Try signing in.');
+      }
+      try {
+        final nextCode = RecoveryCode.generate();
+        final nextRec = await RecoveryKeys.derive(normalizedEmail, nextCode);
+        final nextRecVault = AccountVault.wrapRecoveryKey(nextRec, session.uid, dataKey);
+        await Firebase.setRecovery(session.idToken, nextRec.recoveryAuth, nextRecVault);
+        pendingRecoveryCode = nextCode;
+      } catch (_) {}
+      account = AccountInfo(normalizedEmail, session.uid, session.refreshToken, dataKey);
+      announceDevice(force: true);
+      unawaited(refreshAccount());
+      return null;
+    } on AccountException catch (e) {
+      lastAccountErrorCode = e.code;
+      return e.message;
+    } catch (e) {
+      return "Couldn't reset password: $e";
     } finally {
       accountBusy = false;
       _changed();
@@ -1247,6 +1452,7 @@ class AppState extends ChangeNotifier {
     account = null;
     accountError = null;
     lastAccountErrorCode = null;
+    pendingRecoveryCode = null;
     _devices.clear();
     clipboardSync = false;
     syncTargetId = null;

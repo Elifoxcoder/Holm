@@ -7,6 +7,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:pointycastle/export.dart';
@@ -31,6 +32,7 @@ class AccountException implements Exception {
 /// The keys made from an account's email and password (AccountVault.cs, AccountKeys).
 class AccountKeys {
   static const rounds = 600000;
+  static const minPassword = 8;
   final String signInSecret;
   final Uint8List vaultKey;
   const AccountKeys(this.signInSecret, this.vaultKey);
@@ -49,6 +51,69 @@ class AccountKeys {
     final vault = hkdfExpand(master, utf8.encode('holm vault'));
     master.fillRange(0, master.length, 0);
     return (base64Url(signIn), vault);
+  }
+}
+
+/// Human-typable recovery code: `HN-REC-XXXX-XXXX-XXXX-XXXX-XXXX` (20 chars from a 32-char alphabet, 100 bits).
+class RecoveryCode {
+  static const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  static const length = 20;
+  static final _rand = Random.secure();
+
+  static String generate() {
+    final chars = List<String>.generate(length, (_) => alphabet[_rand.nextInt(alphabet.length)]).join();
+    return format(chars);
+  }
+
+  static String format(String normalized) {
+    final clean = normalize(normalized);
+    final buf = StringBuffer('HN-REC');
+    for (var i = 0; i < length; i += 4) {
+      buf
+        ..write('-')
+        ..write(clean.substring(i, i + 4));
+    }
+    return buf.toString();
+  }
+
+  static String normalize(String raw) => tryNormalize(raw) ?? (throw const FormatException('Invalid recovery code.'));
+
+  static String? tryNormalize(String raw) {
+    var clean = raw.replaceAll(RegExp(r'[\s-]+'), '').toUpperCase();
+    if (clean.startsWith('HNREC')) clean = clean.substring(5);
+    if (clean.length != length) return null;
+    for (var i = 0; i < clean.length; i++) {
+      if (!alphabet.contains(clean[i])) return null;
+    }
+    return clean;
+  }
+}
+
+/// Keys derived from email and recovery code (AccountVault.cs, RecoveryKeys).
+class RecoveryKeys {
+  static const rounds = 200000;
+  final String recoveryAuth;
+  final Uint8List vaultKey;
+  const RecoveryKeys(this.recoveryAuth, this.vaultKey);
+
+  static Future<RecoveryKeys> derive(String email, String code) async {
+    final normalized = RecoveryCode.tryNormalize(code);
+    if (normalized == null) throw const AccountException('That recovery code does not look valid.', 'INVALID_RECOVERY_CODE');
+    final parts = await Isolate.run(() => _derive(email, normalized));
+    return RecoveryKeys(parts.$1, parts.$2);
+  }
+
+  static (String, Uint8List) _derive(String email, String normalizedCode) {
+    final master = pbkdf2Sha256(
+      utf8.encode(normalizedCode),
+      utf8.encode('holm-recovery-v1:${AccountKeys.normalizeEmail(email)}'),
+      rounds,
+      32,
+    );
+    final auth = hkdfExpand(master, utf8.encode('holm recovery auth'));
+    final vault = hkdfExpand(master, utf8.encode('holm recovery vault'));
+    master.fillRange(0, master.length, 0);
+    return (base64Url(auth), vault);
   }
 }
 
@@ -213,6 +278,18 @@ class AccountVault {
     }
   }
 
+  static String wrapRecoveryKey(RecoveryKeys keys, String uid, Uint8List dataKey) => seal(keys.vaultKey, dataKey, 'recovery:$uid');
+
+  static Uint8List unwrapRecoveryKey(RecoveryKeys keys, String uid, String wrapped) {
+    try {
+      return open(keys.vaultKey, wrapped, 'recovery:$uid');
+    } on AccountException {
+      rethrow;
+    } catch (_) {
+      throw const AccountException('The email or recovery code is wrong.', 'INVALID_RECOVERY_CODE');
+    }
+  }
+
   static String sealSection(Uint8List dataKey, String uid, String section, List<int> plain) =>
       seal(dataKey, plain, 'data:$uid/$section');
 
@@ -315,6 +392,70 @@ class Firebase {
     return FirebaseSession(j['user_id'] as String, j['id_token'] as String, j['refresh_token'] as String);
   }
 
+  static Future<void> setRecovery(String idToken, String recoveryAuth, String recoveryVault) async {
+    await _send('POST', '$holyNotchUrl/v1/accounts:setRecovery?key=$firebaseApiKey',
+        jsonBody: {'recoveryAuth': recoveryAuth, 'recoveryVault': recoveryVault}, idToken: idToken);
+  }
+
+  static Future<({String uid, String recoveryVault})> getRecoveryVault(String email, String recoveryAuth) async {
+    final j = await _send('POST', '$holyNotchUrl/v1/accounts:getRecoveryVault?key=$firebaseApiKey',
+        jsonBody: {'email': email, 'recoveryAuth': recoveryAuth});
+    return (uid: j['localId'] as String, recoveryVault: j['recoveryVault'] as String);
+  }
+
+  static Future<FirebaseSession> resetWithRecovery(
+    String email,
+    String recoveryAuth,
+    String newPassword,
+    String newVault, {
+    String? newRecoveryAuth,
+    String? newRecoveryVault,
+  }) async {
+    final j = await _send('POST', '$holyNotchUrl/v1/accounts:resetWithRecovery?key=$firebaseApiKey', jsonBody: {
+      'email': email,
+      'recoveryAuth': recoveryAuth,
+      'newPassword': newPassword,
+      'newVault': newVault,
+      'newRecoveryAuth': ?newRecoveryAuth,
+      'newRecoveryVault': ?newRecoveryVault,
+    });
+    return FirebaseSession(j['localId'] as String, j['idToken'] as String, j['refreshToken'] as String);
+  }
+
+  static Future<FirebaseSession> changePassword(
+    String idToken,
+    String currentPassword,
+    String newPassword,
+    String newVault,
+  ) async {
+    final j = await _send('POST', '$holyNotchUrl/v1/accounts:changePassword?key=$firebaseApiKey',
+        jsonBody: {'currentPassword': currentPassword, 'newPassword': newPassword, 'newVault': newVault}, idToken: idToken);
+    return FirebaseSession(j['localId'] as String, j['idToken'] as String, j['refreshToken'] as String);
+  }
+
+  static Future<void> sendPasswordReset(String email) async {
+    await _send('POST', '$holyNotchUrl/v1/accounts:sendPasswordReset?key=$firebaseApiKey', jsonBody: {'email': email});
+  }
+
+  static Future<FirebaseSession> resetWithEmailCode(
+    String email,
+    String code,
+    String newPassword, {
+    String? newVault,
+    String? newRecoveryAuth,
+    String? newRecoveryVault,
+  }) async {
+    final j = await _send('POST', '$holyNotchUrl/v1/accounts:resetWithEmailCode?key=$firebaseApiKey', jsonBody: {
+      'email': email,
+      'code': code,
+      'newPassword': newPassword,
+      'newVault': ?newVault,
+      'newRecoveryAuth': ?newRecoveryAuth,
+      'newRecoveryVault': ?newRecoveryVault,
+    });
+    return FirebaseSession(j['localId'] as String, j['idToken'] as String, j['refreshToken'] as String);
+  }
+
   /// The document at [path] ("users/uid"), or null if there is none.
   static Future<FirebaseDocument?> getDocument(String path, String idToken) async {
     try {
@@ -403,8 +544,14 @@ class Firebase {
   static String describeError(String code) => switch (code) {
         'EMAIL_EXISTS' => 'There is already a HolyNotch account with this email. Sign in instead.',
         'INVALID_LOGIN_CREDENTIALS' || 'EMAIL_NOT_FOUND' || 'INVALID_PASSWORD' => 'The email or the password is wrong.',
-        'WEAK_PASSWORD' => 'The password needs at least 10 characters.',
+        'WEAK_PASSWORD' => 'The password needs at least ${AccountKeys.minPassword} characters.',
         'INVALID_EMAIL' => "That isn't an email address.",
+        'INVALID_RECOVERY_CODE' => 'The email or recovery code is wrong.',
+        'INVALID_RESET_CODE' => 'That reset code is wrong.',
+        'RESET_CODE_EXPIRED' => 'That reset code has expired. Request a new one.',
+        'SMTP_NOT_CONFIGURED' => 'Email password reset is not available on this server right now. Use your recovery code instead.',
+        'INVALID_RECOVERY_DATA' => 'The recovery data was rejected by the server.',
+        'INVALID_VAULT' => 'The account vault data was rejected by the server.',
         'USER_DISABLED' => 'This HolyNotch account has been switched off.',
         'TOO_MANY_ATTEMPTS_TRY_LATER' => 'Too many tries. Wait a few minutes and try again.',
         'TOKEN_EXPIRED' || 'INVALID_REFRESH_TOKEN' || 'INVALID_ID_TOKEN' || 'USER_NOT_FOUND' => 'You were signed out. Sign in again.',

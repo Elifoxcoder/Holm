@@ -3,8 +3,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Documents;
-using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Holm.App.Controls;
@@ -14,24 +12,18 @@ namespace Holm.App;
 
 /// <summary>
 /// Optional time-synced lyrics panel inside the expanded music player.
-/// Strictly uses real LRC timestamps from LRCLIB (never fake duration-based interpolation).
+/// Powered by real word/syllable-synced APIs (LyricsPlus, Better Lyrics TTML, LRCLIB)
+/// rendered with Apple Music-style 60 FPS animations inside a fixed-height card.
 /// </summary>
 public sealed partial class NotchWindow
 {
     Border _lyricsCard = null!;
-    TextBlock _lyricsPrev = null!, _lyricsCurrent = null!, _lyricsNext1 = null!, _lyricsNext2 = null!;
-    readonly DispatcherTimer _lyricsTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
+    AppleLyricsView _lyricsView = null!;
     CancellationTokenSource? _lyricsFetchCts;
     string? _lyricsTrackKey;
     SyncedLyrics? _currentLyrics;
-    int _lyricsActiveIdx = -2;
-    int _lyricsHighlightedWords = -1;
     Color? _lyricsTint;
 
-    static readonly IBrush LyricsLitBrush = Look.Ink;
-    static readonly IBrush LyricsDimActiveBrush = Look.Prism ? Look.Brush(Look.Current.DimColor) : Look.InkA(0x88);
-    static readonly IBrush LyricsUpcomingBrush = Look.Prism ? Look.Brush(Look.Current.DimColor) : Look.InkA(0x78);
-    static readonly IBrush LyricsFarBrush = Look.Prism ? Look.Brush(Look.Current.FaintColor) : Look.InkA(0x52);
     static readonly IBrush LyricsStaticBackground = Look.Aero || Look.Prism
         ? HubTheme.ActionSurface
         : Look.Pick<IBrush>(Brushes.Transparent, Look.InkA(0x14));
@@ -41,60 +33,33 @@ public sealed partial class NotchWindow
 
     void BuildLyrics()
     {
-        _lyricsPrev = MakeLyricText(12.5, FontWeight.SemiBold, LyricsFarBrush);
-        _lyricsCurrent = MakeLyricText(16.5, FontWeight.Bold, LyricsLitBrush);
-        _lyricsNext1 = MakeLyricText(14, FontWeight.SemiBold, LyricsUpcomingBrush);
-        _lyricsNext2 = MakeLyricText(13, FontWeight.SemiBold, LyricsFarBrush);
-
-        WireLyricSeek(_lyricsPrev, -1);
-        WireLyricSeek(_lyricsNext1, +1);
-        WireLyricSeek(_lyricsNext2, +2);
-
-        var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(_lyricsPrev);
-        stack.Children.Add(_lyricsCurrent);
-        stack.Children.Add(_lyricsNext1);
-        stack.Children.Add(_lyricsNext2);
+        _lyricsView = new AppleLyricsView
+        {
+            PositionProvider = () => _info?.CurrentPosition ?? TimeSpan.Zero,
+        };
+        _lyricsView.SeekRequested += target =>
+        {
+            if (_info is { CanSeek: true })
+            {
+                _media.Seek(target);
+                _lyricsView.NotifySeek(target);
+            }
+        };
 
         _lyricsCard = new Border
         {
             Margin = new Thickness(0, 12, 0, 0),
-            Padding = Look.Pick(new Thickness(12, 10), new Thickness(14, 12)),
+            Padding = Look.Pick(new Thickness(12, 0), new Thickness(14, 0)),
+            Height = AppleLyricsView.PreferredHeight,
             CornerRadius = new CornerRadius(Look.Pick(4, HubTheme.Round(14))),
             Background = LyricsStaticBackground,
             BorderBrush = LyricsBorderBrush,
             BorderThickness = new Thickness(1),
             ClipToBounds = true,
             IsVisible = false,
-            Child = stack,
+            Child = _lyricsView,
         };
         _mediaPanel.Children.Add(_lyricsCard);
-        _lyricsTimer.Tick += (_, _) => TickLyrics(resize: true);
-    }
-
-    static TextBlock MakeLyricText(double size, FontWeight weight, IBrush fg) => new()
-    {
-        FontSize = size,
-        FontWeight = weight,
-        Foreground = fg,
-        TextWrapping = TextWrapping.Wrap,
-        LineHeight = size * 1.24,
-    };
-
-    void WireLyricSeek(TextBlock tb, int offset)
-    {
-        tb.Cursor = new Cursor(StandardCursorType.Hand);
-        tb.PointerPressed += (_, e) =>
-        {
-            if (!e.GetCurrentPoint(tb).Properties.IsLeftButtonPressed) return;
-            if (_info is not { CanSeek: true } || _currentLyrics == null) return;
-            int target = _lyricsActiveIdx + offset;
-            if (target >= 0 && target < _currentLyrics.Lines.Count)
-            {
-                _media.Seek(_currentLyrics.Lines[target].Time);
-                e.Handled = true;
-            }
-        };
     }
 
     void RefreshLyricsSurface(MediaInfo? info)
@@ -152,14 +117,13 @@ public sealed partial class NotchWindow
 
     void StopLyrics()
     {
-        _lyricsTimer.Stop();
+        _lyricsView?.SetPlaybackActive(viewActive: false, isPlaying: false);
+        _lyricsView?.SetLyrics(null, TimeSpan.Zero);
         _lyricsFetchCts?.Cancel();
         _lyricsFetchCts?.Dispose();
         _lyricsFetchCts = null;
         _currentLyrics = null;
         _lyricsTrackKey = null;
-        _lyricsActiveIdx = -2;
-        _lyricsHighlightedWords = -1;
     }
 
     void RefreshLyricsForTrack()
@@ -169,7 +133,7 @@ public sealed partial class NotchWindow
         if (!_settings.Lyrics || !_settings.MediaControls || info == null
             || string.IsNullOrWhiteSpace(info.Title) || string.IsNullOrWhiteSpace(info.Artist))
         {
-            _lyricsTimer.Stop();
+            _lyricsView.SetPlaybackActive(viewActive: false, isPlaying: false);
             if (_lyricsCard.IsVisible)
             {
                 _lyricsCard.IsVisible = false;
@@ -179,20 +143,20 @@ public sealed partial class NotchWindow
         }
 
         RefreshLyricsSurface(info);
+        _lyricsView.CanSeek = info.CanSeek;
 
         string key = LyricsService.MakeTrackKey(info.Title, info.Artist);
         if (key == _lyricsTrackKey)
         {
-            if (_state == NotchState.Expanded) TickLyrics();
+            if (_state == NotchState.Expanded) _lyricsView.NotifyPositionChanged();
             UpdateLyricsTimerState();
             return;
         }
 
         _lyricsTrackKey = key;
         _currentLyrics = null;
-        _lyricsActiveIdx = -2;
-        _lyricsHighlightedWords = -1;
-        _lyricsTimer.Stop();
+        _lyricsView.SetPlaybackActive(viewActive: false, isPlaying: false);
+        _lyricsView.SetLyrics(null, TimeSpan.Zero);
         if (_lyricsCard.IsVisible)
         {
             _lyricsCard.IsVisible = false;
@@ -219,12 +183,7 @@ public sealed partial class NotchWindow
                     _currentLyrics = lyrics;
                     bool show = lyrics != null && lyrics.Lines.Count > 0;
                     _lyricsCard.IsVisible = show;
-                    if (show)
-                    {
-                        _lyricsActiveIdx = -2;
-                        _lyricsHighlightedWords = -1;
-                        TickLyrics();
-                    }
+                    _lyricsView.SetLyrics(show ? lyrics : null, _info?.Duration ?? duration);
                     UpdateLyricsTimerState();
                     if (_state == NotchState.Expanded) ApplyState(animate: true);
                 });
@@ -235,63 +194,18 @@ public sealed partial class NotchWindow
 
     void UpdateLyricsTimerState()
     {
-        bool shouldRun = _opened && !_hiddenForFullscreen && _state == NotchState.Expanded
+        if (_lyricsView == null) return;
+        bool active = _opened && !_hiddenForFullscreen && _state == NotchState.Expanded
             && _mediaPanel.IsVisible && _mainSection.IsVisible && !_clockFullView.IsVisible
-            && _settings.Lyrics && _lyricsCard.IsVisible && _currentLyrics != null && _info?.IsPlaying == true;
-        if (shouldRun && !_lyricsTimer.IsEnabled) _lyricsTimer.Start();
-        else if (!shouldRun && _lyricsTimer.IsEnabled) _lyricsTimer.Stop();
+            && _settings.Lyrics && _lyricsCard.IsVisible && _currentLyrics != null;
+        _lyricsView.CanSeek = _info?.CanSeek == true;
+        _lyricsView.SetPlaybackActive(active, _info?.IsPlaying == true);
     }
 
     void TickLyrics(bool resize = false)
     {
-        var lyrics = _currentLyrics;
-        var info = _info;
-        if (!_settings.Lyrics || !_settings.MediaControls || lyrics == null || info == null || !_lyricsCard.IsVisible) return;
-
-        var (idx, progress) = LyricsService.FindActive(lyrics.Lines, info.CurrentPosition, info.Duration);
-        var lines = lyrics.Lines;
-
-        // Before the first lyric line starts: show upcoming lines dimmed
-        string prevText = idx > 0 ? lines[idx - 1].Text : "";
-        string currText = idx >= 0 ? lines[idx].Text : "•••";
-        string next1Text = idx + 1 < lines.Count ? lines[idx + 1].Text : "";
-        string next2Text = idx + 2 < lines.Count ? lines[idx + 2].Text : "";
-
-        string[] words = currText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        int litWords = idx < 0 || words.Length == 0 ? 0 : Math.Clamp((int)Math.Ceiling(progress * words.Length), 1, words.Length);
-
-        if (idx == _lyricsActiveIdx && litWords == _lyricsHighlightedWords) return;
-        bool lineChanged = idx != _lyricsActiveIdx;
-        _lyricsActiveIdx = idx;
-        _lyricsHighlightedWords = litWords;
-
-        _lyricsPrev.Text = prevText;
-        _lyricsPrev.IsVisible = prevText.Length > 0;
-
-        // Word-by-word highlight on the active line: spoken words full ink, remaining words dimmed
-        _lyricsCurrent.Inlines ??= new InlineCollection();
-        _lyricsCurrent.Inlines.Clear();
-        if (idx < 0 || words.Length == 0)
-        {
-            _lyricsCurrent.Inlines.Add(new Run(currText) { Foreground = LyricsDimActiveBrush });
-        }
-        else if (litWords >= words.Length)
-        {
-            _lyricsCurrent.Inlines.Add(new Run(currText) { Foreground = LyricsLitBrush });
-        }
-        else
-        {
-            string litPart = string.Join(" ", words, 0, litWords) + " ";
-            string dimPart = string.Join(" ", words, litWords, words.Length - litWords);
-            _lyricsCurrent.Inlines.Add(new Run(litPart) { Foreground = LyricsLitBrush });
-            _lyricsCurrent.Inlines.Add(new Run(dimPart) { Foreground = LyricsDimActiveBrush });
-        }
-
-        _lyricsNext1.Text = next1Text;
-        _lyricsNext1.IsVisible = next1Text.Length > 0;
-        _lyricsNext2.Text = next2Text;
-        _lyricsNext2.IsVisible = next2Text.Length > 0;
-
-        if (resize && lineChanged && _state == NotchState.Expanded) ApplyState(animate: true);
+        if (!_settings.Lyrics || !_settings.MediaControls || _currentLyrics == null || _info == null || !_lyricsCard.IsVisible) return;
+        _lyricsView.CanSeek = _info.CanSeek;
+        _lyricsView.NotifyPositionChanged();
     }
 }

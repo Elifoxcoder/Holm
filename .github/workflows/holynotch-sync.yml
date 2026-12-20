@@ -9,8 +9,6 @@
 name: Sync with Holm
 
 on:
-  schedule:
-    - cron: "17 4 * * *" # daily, 04:17 UTC
   workflow_dispatch:
 
 concurrency:
@@ -153,6 +151,12 @@ jobs:
             echo
             echo "Run: $RUN"
           } > body.md
-          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
-          if [ -n "$existing" ]; then gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file body.md
-          else gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file body.md; fi
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number' 2>/dev/null) || {
+            echo "Issues are disabled on this repository; skipping issue report."
+            exit 0
+          }
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file body.md || echo "Issues are disabled on this repository; skipping issue report."
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file body.md || echo "Issues are disabled on this repository; skipping issue report."
+          fi

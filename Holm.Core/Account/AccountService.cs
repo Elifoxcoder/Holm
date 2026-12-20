@@ -82,6 +82,15 @@ internal sealed class AccountService : IDisposable
     public string? Problem { get; private set; }
     /// <summary>Whether an identity-choice prompt between local and account friend keys is pending.</summary>
     public bool IdentityPending => _identityAsked;
+    /// <summary>A newly generated recovery code waiting to be shown and dismissed in the UI (never saved to disk).</summary>
+    public string? PendingRecoveryCode { get; private set; }
+
+    public void ClearPendingRecoveryCode()
+    {
+        if (PendingRecoveryCode == null) return;
+        PendingRecoveryCode = null;
+        Changed?.Invoke();
+    }
 
     static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -129,18 +138,148 @@ internal sealed class AccountService : IDisposable
     public async Task SignUpAsync(string email, string password, CancellationToken ct)
     {
         email = AccountKeys.NormalizeEmail(email);
+        string recoveryCode = RecoveryCode.Generate();
         using var keys = await Task.Run(() => AccountKeys.Derive(email, password), ct).ConfigureAwait(false);
+        using var recoveryKeys = await Task.Run(() => RecoveryKeys.Derive(email, recoveryCode), ct).ConfigureAwait(false);
         var session = await _firebase.SignUpAsync(email, keys.SignInSecret, ct).ConfigureAwait(false);
         byte[] dataKey = AccountVault.NewDataKey();
         try
         {
             await _firebase.PutAsync(UserPath(session.Uid), new Dictionary<string, string> { ["vault"] = AccountVault.WrapDataKey(keys, session.Uid, dataKey) },
                                      null, session.IdToken, ct).ConfigureAwait(false);
-            await BeginAsync(session, dataKey).ConfigureAwait(false);
+            await _firebase.SetRecoveryAsync(recoveryKeys.RecoveryAuth, AccountVault.WrapRecoveryKey(recoveryKeys, session.Uid, dataKey),
+                                             session.IdToken, ct).ConfigureAwait(false);
+            await BeginAsync(session, dataKey, recoveryCode).ConfigureAwait(false);
         }
         catch
         {
             CryptographicOperations.ZeroMemory(dataKey);
+            throw;
+        }
+    }
+
+    /// <summary>Generates and uploads a fresh recovery code for the signed-in account (replaces the old one).</summary>
+    public async Task<string> GenerateRecoveryCodeAsync(CancellationToken ct)
+    {
+        string code = RecoveryCode.Generate();
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var session = await SessionAsync(ct).ConfigureAwait(false);
+            using var recoveryKeys = await Task.Run(() => RecoveryKeys.Derive(session.Email, code), ct).ConfigureAwait(false);
+            byte[] dataKey = (byte[])DataKey().Clone();
+            try
+            {
+                await _firebase.SetRecoveryAsync(recoveryKeys.RecoveryAuth, AccountVault.WrapRecoveryKey(recoveryKeys, session.Uid, dataKey),
+                                                 session.IdToken, ct).ConfigureAwait(false);
+            }
+            finally { CryptographicOperations.ZeroMemory(dataKey); }
+            await _ui(() => { PendingRecoveryCode = code; Changed?.Invoke(); }).ConfigureAwait(false);
+            return code;
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Changes the password while signed in. Re-wraps the same data key so synced data stays intact.</summary>
+    public async Task ChangePasswordAsync(string currentPassword, string newPassword, CancellationToken ct)
+    {
+        if (newPassword.Length < AccountKeys.MinPassword)
+            throw new AccountException($"The password needs at least {AccountKeys.MinPassword} characters.", "WEAK_PASSWORD");
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var session = await SessionAsync(ct).ConfigureAwait(false);
+            string email = session.Email;
+            using var oldKeys = await Task.Run(() => AccountKeys.Derive(email, currentPassword), ct).ConfigureAwait(false);
+            using var newKeys = await Task.Run(() => AccountKeys.Derive(email, newPassword), ct).ConfigureAwait(false);
+            byte[] dataKey = (byte[])DataKey().Clone();
+            string newVault;
+            try { newVault = AccountVault.WrapDataKey(newKeys, session.Uid, dataKey); }
+            finally { CryptographicOperations.ZeroMemory(dataKey); }
+            var fresh = await _firebase.ChangePasswordAsync(oldKeys.SignInSecret, newKeys.SignInSecret, newVault, session.IdToken, ct).ConfigureAwait(false);
+            await _ui(() =>
+            {
+                if (!SignedIn) return;
+                _session = fresh;
+                byte[] refreshBytes = System.Text.Encoding.UTF8.GetBytes(fresh.RefreshToken);
+                try { _file.RefreshToken = Protect(refreshBytes); }
+                finally { CryptographicOperations.ZeroMemory(refreshBytes); }
+                Save();
+                Changed?.Invoke();
+            }).ConfigureAwait(false);
+            Diag.Log("Account: password changed");
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Resets a forgotten password using a recovery code, rotates to a fresh recovery code, and keeps all cloud data.</summary>
+    public async Task<string> ResetWithRecoveryAsync(string email, string recoveryCode, string newPassword, CancellationToken ct)
+    {
+        email = AccountKeys.NormalizeEmail(email);
+        if (!RecoveryCode.TryNormalize(recoveryCode, out _))
+            throw new AccountException("That recovery code isn't valid.", "INVALID_RECOVERY_CODE");
+        if (newPassword.Length < AccountKeys.MinPassword)
+            throw new AccountException($"The password needs at least {AccountKeys.MinPassword} characters.", "WEAK_PASSWORD");
+
+        string newCode = RecoveryCode.Generate();
+        using var recoveryKeys = await Task.Run(() => RecoveryKeys.Derive(email, recoveryCode), ct).ConfigureAwait(false);
+        using var newKeys = await Task.Run(() => AccountKeys.Derive(email, newPassword), ct).ConfigureAwait(false);
+        using var newRecoveryKeys = await Task.Run(() => RecoveryKeys.Derive(email, newCode), ct).ConfigureAwait(false);
+
+        var rec = await _firebase.GetRecoveryVaultAsync(email, recoveryKeys.RecoveryAuth, ct).ConfigureAwait(false);
+        byte[] dataKey;
+        try { dataKey = AccountVault.UnwrapRecoveryKey(recoveryKeys, rec.Uid, rec.RecoveryVault); }
+        catch (CryptographicException ex) { throw new AccountException("That recovery code didn't match this account.", "INVALID_RECOVERY_CODE", ex); }
+
+        try
+        {
+            string newVault = AccountVault.WrapDataKey(newKeys, rec.Uid, dataKey);
+            string newRecVault = AccountVault.WrapRecoveryKey(newRecoveryKeys, rec.Uid, dataKey);
+            var session = await _firebase.ResetWithRecoveryAsync(email, recoveryKeys.RecoveryAuth, newKeys.SignInSecret, newVault,
+                                                                 newRecoveryKeys.RecoveryAuth, newRecVault, ct).ConfigureAwait(false);
+            await BeginAsync(session, dataKey, newCode).ConfigureAwait(false);
+            return newCode;
+        }
+        catch
+        {
+            if (!ReferenceEquals(_dataKey, dataKey)) CryptographicOperations.ZeroMemory(dataKey);
+            throw;
+        }
+    }
+
+    /// <summary>Sends a 6-digit password reset code to the account's email address (if SMTP is enabled on the server).</summary>
+    public Task SendPasswordResetAsync(string email, CancellationToken ct)
+        => _firebase.SendPasswordResetAsync(AccountKeys.NormalizeEmail(email), ct);
+
+    /// <summary>Resets a forgotten password with an email code, creates a new data key &amp; recovery code, and re-syncs local data.</summary>
+    public async Task<string> ResetWithEmailCodeAsync(string email, string code, string newPassword, CancellationToken ct)
+    {
+        email = AccountKeys.NormalizeEmail(email);
+        code = code.Trim();
+        if (code.Length != 6 || !code.All(char.IsAsciiDigit))
+            throw new AccountException("Enter the 6-digit code from your email.", "INVALID_RESET_CODE");
+        if (newPassword.Length < AccountKeys.MinPassword)
+            throw new AccountException($"The password needs at least {AccountKeys.MinPassword} characters.", "WEAK_PASSWORD");
+
+        string newCode = RecoveryCode.Generate();
+        using var newKeys = await Task.Run(() => AccountKeys.Derive(email, newPassword), ct).ConfigureAwait(false);
+        using var newRecoveryKeys = await Task.Run(() => RecoveryKeys.Derive(email, newCode), ct).ConfigureAwait(false);
+
+        // Step 1: reset password and wipe unreadable old cloud docs (returns uid so new vault & recovery are bound to uid).
+        var session = await _firebase.ResetWithEmailCodeAsync(email, code, newKeys.SignInSecret, null, null, null, ct).ConfigureAwait(false);
+        byte[] dataKey = AccountVault.NewDataKey();
+        try
+        {
+            await _firebase.PutAsync(UserPath(session.Uid), new Dictionary<string, string> { ["vault"] = AccountVault.WrapDataKey(newKeys, session.Uid, dataKey) },
+                                     null, session.IdToken, ct).ConfigureAwait(false);
+            await _firebase.SetRecoveryAsync(newRecoveryKeys.RecoveryAuth, AccountVault.WrapRecoveryKey(newRecoveryKeys, session.Uid, dataKey),
+                                             session.IdToken, ct).ConfigureAwait(false);
+            await BeginAsync(session, dataKey, newCode).ConfigureAwait(false);
+            return newCode;
+        }
+        catch
+        {
+            if (!ReferenceEquals(_dataKey, dataKey)) CryptographicOperations.ZeroMemory(dataKey);
             throw;
         }
     }
@@ -182,7 +321,7 @@ internal sealed class AccountService : IDisposable
         }
     }
 
-    async Task BeginAsync(FirebaseSession session, byte[] dataKey)
+    async Task BeginAsync(FirebaseSession session, byte[] dataKey, string? pendingRecoveryCode = null)
     {
         await _ui(() =>
         {
@@ -192,6 +331,7 @@ internal sealed class AccountService : IDisposable
             _identityChoice = null;
             _identityAsked = false;
             _synced = null;
+            PendingRecoveryCode = pendingRecoveryCode;
             byte[] refreshBytes = System.Text.Encoding.UTF8.GetBytes(session.RefreshToken);
             string protectedRefresh;
             try { protectedRefresh = Protect(refreshBytes); }
@@ -217,6 +357,7 @@ internal sealed class AccountService : IDisposable
         _every.Change(Timeout.Infinite, Timeout.Infinite);
         _soon.Change(Timeout.Infinite, Timeout.Infinite);
         _session = null;
+        PendingRecoveryCode = null;
         if (_dataKey != null) CryptographicOperations.ZeroMemory(_dataKey);
         _dataKey = null;
         _file = new AccountFile();

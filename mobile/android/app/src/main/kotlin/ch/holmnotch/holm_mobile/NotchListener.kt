@@ -24,6 +24,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -35,13 +36,21 @@ class NotchListener : NotificationListenerService() {
     private var sessions: MediaSessionManager? = null
     private var controller: MediaController? = null
     private val iconsSent = mutableSetOf<String>()
+    private enum class ArtSource { NONE, NOTIFICATION, URI, BITMAP }
+
     private var lastArtKey: String? = null
-    /** Covers loaded from a player's link (Spotify gives one instead of a picture), by song. */
+    private var lastArtUri: String? = null
+    private var lastArtDigest: String? = null
+    private var lastBmpDigest: String? = null
+    private var lastArtSource: ArtSource = ArtSource.NONE
+    private var prevSongArtDigest: String? = null
+    /** Covers loaded from a player's link (Spotify gives one instead of a picture), by song + uri. */
     private val artFromUri = object : LinkedHashMap<String, ByteArray>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 8
     }
     private var artLoad: ArtLoad? = null
     private var artLoadingKey: String? = null
+    private var artLoadingUri: String? = null
 
     private class ArtLoad {
         @Volatile var cancelled = false
@@ -66,9 +75,11 @@ class NotchListener : NotificationListenerService() {
         }
     }
 
-    /** The song whose cover is still missing, and how often it was looked for again. */
+    /** The song whose cover is still missing or provisional, and how often it was looked for again. */
     private var artMissingKey: String? = null
     private var artRetries = 0
+    private var artRetryPending = false
+    private var artRetryRunnable: Runnable? = null
     private val me get() = ComponentName(this, NotchListener::class.java)
 
     private val onSessions = MediaSessionManager.OnActiveSessionsChangedListener { list -> pick(list ?: emptyList()) }
@@ -105,6 +116,8 @@ class NotchListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         cancelArt()
+        cancelArtRetry()
+        resetArtState()
         artFromUri.clear()
         sessions?.removeOnActiveSessionsChangedListener(onSessions)
         controller?.unregisterCallback(onMedia)
@@ -129,7 +142,9 @@ class NotchListener : NotificationListenerService() {
     /** Everything as it is now, without popping anything out (the notch just started). */
     fun resendAll() {
         runCatching { activeNotifications }.getOrNull()?.forEach { send(it, initial = true) }
-        lastArtKey = null
+        cancelArt()
+        cancelArtRetry()
+        resetArtState()
         sendMedia()
         sendDnd()
     }
@@ -433,14 +448,35 @@ class NotchListener : NotificationListenerService() {
             controller?.unregisterCallback(onMedia)
             controller = next
             next?.registerCallback(onMedia, NotchBridge.handler)
-            lastArtKey = null
+            cancelArt()
+            cancelArtRetry()
+            resetArtState()
         }
         sendMedia()
     }
 
+    private fun resetArtState() {
+        lastArtKey = null
+        lastArtUri = null
+        lastArtDigest = null
+        lastBmpDigest = null
+        lastArtSource = ArtSource.NONE
+        prevSongArtDigest = null
+    }
+
+    private fun artUriOf(meta: MediaMetadata): String? =
+        listOf(MediaMetadata.METADATA_KEY_ALBUM_ART_URI, MediaMetadata.METADATA_KEY_ART_URI, MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+            .firstNotNullOfOrNull { meta.getString(it)?.takeIf { s -> s.isNotBlank() } }
+
+    private fun uriCacheKey(artKey: String, artUri: String) = "$artKey|$artUri"
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
     private fun sendMedia() {
         if (NotchBridge.isDeviceLocked(this)) {
             cancelArt()
+            cancelArtRetry()
             return
         }
         val c = controller
@@ -448,6 +484,8 @@ class NotchListener : NotificationListenerService() {
         val state = c?.playbackState
         if (c == null || meta == null) {
             cancelArt()
+            cancelArtRetry()
+            resetArtState()
             NotchBridge.toNotch(mapOf("type" to "media", "active" to false))
             return
         }
@@ -455,14 +493,133 @@ class NotchListener : NotificationListenerService() {
         val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
         val artKey = "${c.packageName}|$title|$artist"
+        val artUri = artUriOf(meta)
+        val bmpBytes = (meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON))
+            ?.let { runCatching { png(it, 256) }.getOrNull() }
+        val bmpDigest = bmpBytes?.let(::sha256)
+        val cachedUriBytes = artUri?.let { artFromUri[uriCacheKey(artKey, it)] }
+        val cachedUriDigest = cachedUriBytes?.let(::sha256)
         var art: ByteArray? = null
         if (artKey != lastArtKey) {
-            val bmp = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-            art = bmp?.let { runCatching { png(it, 256) }.getOrNull() } ?: artFromUri[artKey] ?: coverFromNotification(c.packageName, title)
-            if (art != null) cancelArt() else loadArt(artKey, meta)
-            // Players often send the title first and the cover a moment later: only a song with its cover counts as sent.
-            if (art != null) lastArtKey = artKey else lookAgainForArt(artKey)
+            prevSongArtDigest = lastArtDigest
+            lastArtKey = artKey
+            lastArtUri = null
+            lastArtSource = ArtSource.NONE
+            lastArtDigest = null
+            lastBmpDigest = null
+            cancelArt()
+            cancelArtRetry()
+
+            val bmpIsStale = prevSongArtDigest != null && bmpDigest == prevSongArtDigest
+            if (bmpBytes != null && !bmpIsStale) {
+                art = bmpBytes
+                lastArtDigest = bmpDigest
+                lastBmpDigest = bmpDigest
+                lastArtSource = ArtSource.BITMAP
+                lastArtUri = artUri
+            } else if (cachedUriBytes != null && (bmpBytes == null || cachedUriDigest != prevSongArtDigest)) {
+                art = cachedUriBytes
+                lastArtDigest = cachedUriDigest
+                lastBmpDigest = bmpDigest
+                lastArtSource = ArtSource.URI
+                lastArtUri = artUri
+                if (prevSongArtDigest != null && cachedUriDigest == prevSongArtDigest) {
+                    lookAgainForArt(artKey)
+                }
+            } else if (bmpBytes != null) {
+                // Player briefly reused the previous track's bitmap: show it provisionally,
+                // keep retrying, and allow a URI fetch or later bitmap to replace it.
+                art = bmpBytes
+                lastArtDigest = bmpDigest
+                lastBmpDigest = bmpDigest
+                lastArtSource = ArtSource.BITMAP
+                lastArtUri = null
+                if (artUri != null) loadArt(artKey, artUri)
+                lookAgainForArt(artKey)
+            } else {
+                // Never let a notification icon block fetching art from artUri.
+                if (artUri != null) loadArt(artKey, artUri)
+                val notifBytes = coverFromNotification(c.packageName, title)
+                if (notifBytes != null) {
+                    art = notifBytes
+                    lastArtDigest = sha256(notifBytes)
+                    lastArtSource = ArtSource.NOTIFICATION
+                    if (prevSongArtDigest != null && lastArtDigest == prevSongArtDigest) {
+                        lookAgainForArt(artKey)
+                    }
+                } else {
+                    lookAgainForArt(artKey)
+                }
+            }
+        } else {
+            val isStale = prevSongArtDigest != null && lastArtDigest == prevSongArtDigest
+            val uriChanged = artUri != null && artUri != lastArtUri
+            val bmpIsStale = prevSongArtDigest != null && bmpDigest == prevSongArtDigest
+
+            if (bmpBytes != null && bmpDigest != lastBmpDigest) {
+                lastBmpDigest = bmpDigest
+                if (bmpDigest != lastArtDigest) {
+                    art = bmpBytes
+                    lastArtDigest = bmpDigest
+                    lastArtSource = ArtSource.BITMAP
+                    if (!bmpIsStale) {
+                        lastArtUri = artUri
+                        cancelArt()
+                        cancelArtRetry()
+                    } else {
+                        if (artUri != null) loadArt(artKey, artUri)
+                        lookAgainForArt(artKey)
+                    }
+                } else if (!bmpIsStale) {
+                    lastArtSource = ArtSource.BITMAP
+                    lastArtUri = artUri
+                    cancelArt()
+                    cancelArtRetry()
+                }
+            }
+
+            if (art == null && artUri != null) {
+                val canUseUri = lastArtSource != ArtSource.BITMAP || isStale || uriChanged
+                if (cachedUriBytes != null && canUseUri) {
+                    if (cachedUriDigest != lastArtDigest) {
+                        art = cachedUriBytes
+                        lastArtDigest = cachedUriDigest
+                        lastArtSource = ArtSource.URI
+                        lastArtUri = artUri
+                        if (prevSongArtDigest != null && cachedUriDigest == prevSongArtDigest) {
+                            lookAgainForArt(artKey)
+                        } else {
+                            cancelArtRetry()
+                        }
+                    } else if (lastArtSource == ArtSource.NOTIFICATION || uriChanged) {
+                        lastArtSource = ArtSource.URI
+                        lastArtUri = artUri
+                        if (!isStale) cancelArtRetry()
+                    }
+                } else if (cachedUriBytes == null && canUseUri) {
+                    loadArt(artKey, artUri)
+                    if (lastArtSource == ArtSource.NONE || isStale) lookAgainForArt(artKey)
+                }
+            }
+
+            if (art == null && bmpBytes == null && lastArtSource != ArtSource.BITMAP && lastArtSource != ArtSource.URI) {
+                val notifBytes = coverFromNotification(c.packageName, title)
+                if (notifBytes != null) {
+                    val notifDigest = sha256(notifBytes)
+                    if (notifDigest != lastArtDigest) {
+                        art = notifBytes
+                        lastArtDigest = notifDigest
+                        lastArtSource = ArtSource.NOTIFICATION
+                        if (prevSongArtDigest != null && notifDigest == prevSongArtDigest) {
+                            lookAgainForArt(artKey)
+                        }
+                    }
+                } else if (lastArtSource == ArtSource.NONE) {
+                    lookAgainForArt(artKey)
+                }
+            }
         }
         val (canLike, liked) = likeState(c, meta, state)
         NotchBridge.toNotch(
@@ -528,20 +685,41 @@ class NotchListener : NotificationListenerService() {
         return false to false
     }
 
+    private fun needsArtRetry(artKey: String): Boolean {
+        if (lastArtKey != artKey) return true
+        if (lastArtSource == ArtSource.NONE || lastArtSource == ArtSource.NOTIFICATION) return true
+        return prevSongArtDigest != null && lastArtDigest == prevSongArtDigest
+    }
+
     /**
      * Skipped with the headphones, the screen off: some players (Spotify) fetch the cover only later and say so on no
      * channel the notch hears. Looked for again a few times, as long as that song plays.
      */
     private fun lookAgainForArt(artKey: String) {
         if (artMissingKey != artKey) {
+            cancelArtRetry()
             artMissingKey = artKey
             artRetries = 0
         }
-        if (artRetries >= 4) return
+        if (artRetryPending || artRetries >= 4) return
         val delay = longArrayOf(800, 2000, 5000, 10000)[artRetries++]
-        NotchBridge.handler.postDelayed({
-            if (artMissingKey == artKey && lastArtKey != artKey) sendMedia()
-        }, delay)
+        artRetryPending = true
+        val runnable = Runnable {
+            if (artMissingKey != artKey) return@Runnable
+            artRetryPending = false
+            artRetryRunnable = null
+            if (needsArtRetry(artKey)) sendMedia()
+        }
+        artRetryRunnable = runnable
+        NotchBridge.handler.postDelayed(runnable, delay)
+    }
+
+    private fun cancelArtRetry() {
+        artRetryRunnable?.let { NotchBridge.handler.removeCallbacks(it) }
+        artRetryRunnable = null
+        artRetryPending = false
+        artMissingKey = null
+        artRetries = 0
     }
 
     /**
@@ -549,19 +727,19 @@ class NotchListener : NotificationListenerService() {
      * fetched once in the background, then the song is sent again with it. Both the compressed input and decoded
      * bitmap are bounded; an obsolete load is cancelled when the song changes or the listener disconnects.
      */
-    private fun loadArt(artKey: String, meta: MediaMetadata) {
-        if (artLoadingKey != artKey) cancelArt()
-        val uri = listOf(MediaMetadata.METADATA_KEY_ALBUM_ART_URI, MediaMetadata.METADATA_KEY_ART_URI, MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
-            .firstNotNullOfOrNull { meta.getString(it)?.takeIf { s -> s.isNotBlank() } }
-            ?.let(Uri::parse) ?: return
+    private fun loadArt(artKey: String, uriStr: String) {
+        if (artLoadingKey != artKey || artLoadingUri != uriStr) cancelArt()
+        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
         if (scheme != "https" && scheme != "content") return
         if (scheme == "content" && !UriSecurity.isAllowedContentUri(this, uri)) return
-        if (artLoadingKey == artKey && artLoad?.cancelled == false) return
+        if (artLoadingKey == artKey && artLoadingUri == uriStr && artLoad?.cancelled == false) return
 
+        val cacheKey = uriCacheKey(artKey, uriStr)
         val request = ArtLoad()
         artLoad = request
         artLoadingKey = artKey
+        artLoadingUri = uriStr
         val timeout = Runnable { if (!request.finished) request.cancel() }
         request.timeout = timeout
         NotchBridge.handler.postDelayed(timeout, ART_TIMEOUT_MS)
@@ -573,9 +751,14 @@ class NotchListener : NotificationListenerService() {
                 if (artLoad !== request) return@post
                 artLoad = null
                 artLoadingKey = null
+                artLoadingUri = null
                 if (!request.cancelled && bytes != null) {
-                    artFromUri[artKey] = bytes
-                    if (lastArtKey != artKey) sendMedia()
+                    artFromUri[cacheKey] = bytes
+                    val digest = sha256(bytes)
+                    val isStale = prevSongArtDigest != null && lastArtDigest == prevSongArtDigest
+                    if (lastArtKey == artKey && (lastArtSource != ArtSource.BITMAP || isStale || digest != lastArtDigest)) {
+                        sendMedia()
+                    }
                 }
             }
         }, "HolmArt")
@@ -586,6 +769,7 @@ class NotchListener : NotificationListenerService() {
         artLoad?.cancel()
         artLoad = null
         artLoadingKey = null
+        artLoadingUri = null
     }
 
     private fun fetchArt(uri: Uri, request: ArtLoad): ByteArray? {
@@ -693,9 +877,10 @@ class NotchListener : NotificationListenerService() {
         val n = (players.firstOrNull {
             it.notification.extras.getParcelable(Notification.EXTRA_MEDIA_SESSION, android.media.session.MediaSession.Token::class.java) == token
         } ?: players.firstOrNull { it.notification.getLargeIcon() != null })?.notification ?: return null
-        // Right after a skip the notification may still show the song before: compare leniently if multiple players.
+        // Right after a skip the notification may still show the previous song: always require the title to match.
+        val expected = title?.trim()
         val shows = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
-        if (players.size > 1 && title != null && shows != null && !shows.equals(title.trim(), ignoreCase = true)) return null
+        if (!expected.isNullOrEmpty() && (shows.isNullOrEmpty() || !shows.equals(expected, ignoreCase = true))) return null
         val drawable = n.getLargeIcon()?.loadDrawable(this) ?: return null
         png(drawable, 256)
     }.getOrNull()

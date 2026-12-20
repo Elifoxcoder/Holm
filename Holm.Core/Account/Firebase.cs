@@ -39,6 +39,9 @@ public sealed class AccountException : IOException
 /// <summary>A signed-in session: who, and the tokens to act for them.</summary>
 public sealed record FirebaseSession(string Uid, string Email, string IdToken, string RefreshToken, DateTimeOffset Expires);
 
+/// <summary>The recovery vault fetched after proving knowledge of the recovery code.</summary>
+public sealed record RecoveryVaultResult(string Uid, string RecoveryVault);
+
 /// <summary>A document as Holm keeps it: string fields only, and the server's time of its last change.</summary>
 public sealed record FirebaseDocument(IReadOnlyDictionary<string, string> Fields, string UpdateTime);
 
@@ -77,8 +80,85 @@ public sealed class FirebaseClient
     {
         var body = new JsonObject { ["email"] = email, ["password"] = secret, ["returnSecureToken"] = true };
         var json = await SendAsync(HttpMethod.Post, AuthUrl(method), body, null, ct).ConfigureAwait(false);
-        return new FirebaseSession(Text(json, "localId"), Text(json, "email"), Text(json, "idToken"), Text(json, "refreshToken"),
-                                   DateTimeOffset.UtcNow.AddSeconds(Seconds(json, "expiresIn")));
+        return ToSession(json);
+    }
+
+    static FirebaseSession ToSession(JsonNode? json)
+        => new(Text(json, "localId"), Text(json, "email"), Text(json, "idToken"), Text(json, "refreshToken"),
+               DateTimeOffset.UtcNow.AddSeconds(Seconds(json, "expiresIn")));
+
+    /// <summary>Stores the recovery auth hash and recovery-wrapped data key for the signed-in account.</summary>
+    public async Task SetRecoveryAsync(string recoveryAuth, string recoveryVault, string idToken, CancellationToken ct)
+    {
+        var body = new JsonObject { ["recoveryAuth"] = recoveryAuth, ["recoveryVault"] = recoveryVault };
+        await SendAsync(HttpMethod.Post, AuthUrl("setRecovery"), body, idToken, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Verifies the recovery code auth hash and returns the account uid and recovery-wrapped data key.</summary>
+    public async Task<RecoveryVaultResult> GetRecoveryVaultAsync(string email, string recoveryAuth, CancellationToken ct)
+    {
+        var body = new JsonObject { ["email"] = email, ["recoveryAuth"] = recoveryAuth };
+        var json = await SendAsync(HttpMethod.Post, AuthUrl("getRecoveryVault"), body, null, ct).ConfigureAwait(false);
+        return new RecoveryVaultResult(Text(json, "localId"), Text(json, "recoveryVault"));
+    }
+
+    /// <summary>Resets the password using a verified recovery code while preserving all encrypted sync documents.</summary>
+    public async Task<FirebaseSession> ResetWithRecoveryAsync(string email, string recoveryAuth, string newPassword, string newVault,
+                                                              string? newRecoveryAuth, string? newRecoveryVault, CancellationToken ct)
+    {
+        var body = new JsonObject
+        {
+            ["email"] = email,
+            ["recoveryAuth"] = recoveryAuth,
+            ["newPassword"] = newPassword,
+            ["newVault"] = newVault,
+        };
+        if (newRecoveryAuth != null && newRecoveryVault != null)
+        {
+            body["newRecoveryAuth"] = newRecoveryAuth;
+            body["newRecoveryVault"] = newRecoveryVault;
+        }
+        var json = await SendAsync(HttpMethod.Post, AuthUrl("resetWithRecovery"), body, null, ct).ConfigureAwait(false);
+        return ToSession(json);
+    }
+
+    /// <summary>Changes the password for the signed-in account and revokes all older sessions.</summary>
+    public async Task<FirebaseSession> ChangePasswordAsync(string currentPassword, string newPassword, string newVault,
+                                                           string idToken, CancellationToken ct)
+    {
+        var body = new JsonObject
+        {
+            ["currentPassword"] = currentPassword,
+            ["newPassword"] = newPassword,
+            ["newVault"] = newVault,
+        };
+        var json = await SendAsync(HttpMethod.Post, AuthUrl("changePassword"), body, idToken, ct).ConfigureAwait(false);
+        return ToSession(json);
+    }
+
+    /// <summary>Requests a 6-digit password reset email code (returns ok even for unknown emails).</summary>
+    public async Task SendPasswordResetAsync(string email, CancellationToken ct)
+        => await SendAsync(HttpMethod.Post, AuthUrl("sendPasswordReset"), new JsonObject { ["email"] = email }, null, ct).ConfigureAwait(false);
+
+    /// <summary>Resets the password with a 6-digit email code (clears old unreadable cloud sync data).</summary>
+    public async Task<FirebaseSession> ResetWithEmailCodeAsync(string email, string code, string newPassword, string? newVault = null,
+                                                               string? newRecoveryAuth = null, string? newRecoveryVault = null,
+                                                               CancellationToken ct = default)
+    {
+        var body = new JsonObject
+        {
+            ["email"] = email,
+            ["code"] = code,
+            ["newPassword"] = newPassword,
+        };
+        if (newVault != null) body["newVault"] = newVault;
+        if (newRecoveryAuth != null && newRecoveryVault != null)
+        {
+            body["newRecoveryAuth"] = newRecoveryAuth;
+            body["newRecoveryVault"] = newRecoveryVault;
+        }
+        var json = await SendAsync(HttpMethod.Post, AuthUrl("resetWithEmailCode"), body, null, ct).ConfigureAwait(false);
+        return ToSession(json);
     }
 
     /// <summary>A fresh ID token (they last an hour) from the refresh token, which lasts until the password changes or the account goes.</summary>
@@ -236,6 +316,13 @@ public sealed class FirebaseClient
         "EMAIL_EXISTS" => "There is already a HolyNotch account with this email. Sign in instead.",
         "INVALID_LOGIN_CREDENTIALS" or "EMAIL_NOT_FOUND" or "INVALID_PASSWORD" => "The email or the password is wrong.",
         "INVALID_EMAIL" => "That isn't an email address.",
+        "WEAK_PASSWORD" => "The password needs at least 8 characters.",
+        "INVALID_RECOVERY_CODE" => "That recovery code didn't match this account.",
+        "INVALID_RESET_CODE" => "That reset code isn't right. Check the email and try again.",
+        "RESET_CODE_EXPIRED" => "That reset code has expired. Request a new one.",
+        "SMTP_NOT_CONFIGURED" => "Email reset isn't available on this server right now. Use your recovery code instead.",
+        "INVALID_RECOVERY_DATA" => "The recovery data couldn't be saved. Try again.",
+        "INVALID_VAULT" => "The encrypted vault data was refused. Try again.",
         "USER_DISABLED" => "This HolyNotch account has been switched off.",
         "TOO_MANY_ATTEMPTS_TRY_LATER" => "Too many tries. Wait a few minutes and try again.",
         "TOKEN_EXPIRED" or "INVALID_REFRESH_TOKEN" or "INVALID_ID_TOKEN" or "USER_NOT_FOUND" => "You were signed out. Sign in again.",

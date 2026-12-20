@@ -52,7 +52,7 @@ if ($file -ne "$version.0") { throw "The exe's file version is $file, not $versi
 if ($info.ProductName -ne "HolyNotch") { throw "The exe's product name is '$($info.ProductName)', not 'HolyNotch'." }
 if (-not (Test-Path "$out/linux-x64/Holm.App")) { throw "The Linux build has no Holm.App binary." }
 
-$about = "HolyNotch is a fork of Holm by ademerci (MIT License). Downloads: https://sites.elifox.ch/holynotch"
+$about = "HolyNotch is a fork of Holm by ademerci (Apache-2.0 License). Downloads: https://sites.elifox.ch/holynotch"
 $pkg = Join-Path $out "pkg"
 $win = Join-Path $pkg "win"; $linux = Join-Path $pkg "linux"
 New-Item -ItemType Directory -Force $win, $linux | Out-Null

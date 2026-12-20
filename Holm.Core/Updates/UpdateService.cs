@@ -19,7 +19,7 @@ internal sealed record UpdateRelease(Version Version, string Tag, Uri ReleaseUrl
 /// <summary>
 /// Finds the newest stable HolyNotch and stages a verified standalone executable without touching the installed app.
 /// First HolyNotch's own update server (<see cref="ServerBase"/>: latest.json and the zip, as the phone app's updates);
-/// GitHub's releases only when that server can't be reached or answers nonsense. Either way the zip's SHA-256 and the
+/// GitHub's releases when that server can't be reached, answers nonsense, or lags behind. Either way the zip's SHA-256 and the
 /// exe's version and product name are checked before anything is installed.
 /// </summary>
 internal sealed class UpdateService : IDisposable
@@ -50,13 +50,28 @@ internal sealed class UpdateService : IDisposable
 
     public async Task<UpdateRelease?> CheckAsync(Version currentVersion, CancellationToken ct = default)
     {
-        try { return await CheckServerAsync(currentVersion, ct).ConfigureAwait(false); }
+        try
+        {
+            var serverRelease = await CheckServerAsync(currentVersion, ct).ConfigureAwait(false);
+            if (serverRelease != null) return serverRelease;
+        }
         catch (Exception ex) when (ex is HttpRequestException or InvalidDataException or JsonException
                                    || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
             // The own server is down or broken: GitHub's releases, as before.
             Diag.Log("Updates: HolyNotch's update server failed (" + ex.Message + "), asking GitHub");
+        }
+
+        // Also check GitHub when the own server returned no newer version (e.g. a lagging latest.json).
+        try
+        {
             return await CheckGitHubAsync(currentVersion, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidDataException or JsonException
+                                   || ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            Diag.Log("Updates: GitHub fallback check failed (" + ex.Message + ")");
+            return null;
         }
     }
 

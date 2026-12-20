@@ -1109,16 +1109,16 @@ class NotchController extends ChangeNotifier {
     mediaReceived = DateTime.now();
     final art = e['art'] as Uint8List?;
     final artKey = e['artKey'] as String?;
-    // A new song, or the same song's cover arriving late (players send the title first, the picture after).
-    if (artKey != _artKey || (art != null && (this.art == null || cover == null))) {
+    final songChanged = artKey != _artKey;
+    // A new song, or the same song's cover arriving late / changing (players send the title first, the picture after).
+    if (songChanged || (art != null && (!listEquals(this.art, art) || this.art == null || cover == null))) {
       _artKey = artKey;
-      if (art != null || artKey != _artKey) this.art = art;
-      if (art != null) this.art = art;
+      this.art = art;
       cover = null;
-      if (this.art != null) {
-        final bytes = this.art!;
+      if (art != null) {
+        final bytes = art;
         CoverColors.of(bytes).then((c) {
-          if (_artKey == artKey) {
+          if (_artKey == artKey && identical(this.art, bytes)) {
             cover = c;
             notifyListeners();
           }

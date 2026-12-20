@@ -44,13 +44,42 @@ public class UpdateServiceTests
     }
 
     [Fact]
-    public async Task The_same_version_on_the_own_server_means_no_update_without_asking_GitHub()
+    public async Task The_same_version_on_both_servers_means_no_update()
     {
-        var handler = new FakeHandler(_ => Json($$"""{"version":"2.4.1","file":"HolyNotch-2.4.1-win-x64.zip","size":1234,"sha256":"{{Sha}}"}"""));
+        var handler = new FakeHandler(r => r.RequestUri!.Host == "api.github.com"
+            ? Json(GitHubRelease("v2.4.1"))
+            : Json($$"""{"version":"2.4.1","file":"HolyNotch-2.4.1-win-x64.zip","size":1234,"sha256":"{{Sha}}"}"""));
         using var updates = new UpdateService(new HttpClient(handler));
 
         Assert.Null(await updates.CheckAsync(new Version(2, 4, 1, 0)));
-        Assert.Single(handler.Asked);
+        Assert.Equal(2, handler.Asked.Count);
+    }
+
+    [Fact]
+    public async Task A_lagging_own_server_falls_back_to_a_newer_GitHub_release()
+    {
+        var handler = new FakeHandler(r => r.RequestUri!.Host == "api.github.com"
+            ? Json(GitHubRelease("v2.10.1"))
+            : Json($$"""{"version":"2.5.19","file":"HolyNotch-2.5.19-win-x64.zip","size":1234,"sha256":"{{Sha}}"}"""));
+        using var updates = new UpdateService(new HttpClient(handler));
+
+        var release = await updates.CheckAsync(new Version(2, 9, 1, 0));
+
+        Assert.NotNull(release);
+        Assert.Equal(new Version(2, 10, 1), release!.Version);
+        Assert.StartsWith("https://github.com/Elifoxcoder/Holm/releases/download/v2.10.1/", release.DownloadUrl.AbsoluteUri);
+        Assert.Equal(2, handler.Asked.Count);
+    }
+
+    [Fact]
+    public async Task A_lagging_own_server_with_unreachable_GitHub_returns_null()
+    {
+        var handler = new FakeHandler(r => r.RequestUri!.Host == "api.github.com"
+            ? new HttpResponseMessage(HttpStatusCode.Forbidden)
+            : Json($$"""{"version":"2.5.19","file":"HolyNotch-2.5.19-win-x64.zip","size":1234,"sha256":"{{Sha}}"}"""));
+        using var updates = new UpdateService(new HttpClient(handler));
+
+        Assert.Null(await updates.CheckAsync(new Version(2, 9, 1, 0)));
     }
 
     [Theory]

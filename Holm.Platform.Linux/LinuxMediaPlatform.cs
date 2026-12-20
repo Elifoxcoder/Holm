@@ -137,7 +137,14 @@ public sealed class LinuxMediaPlatform : IMediaPlatform
 
         // Microseconds, in whichever number type the player picked.
         double length = metadata.TryGetValue("mpris:length", out var l) ? Number(l) ?? 0 : 0;
-        double position = p.TryGetValue("Position", out var pos) ? Number(pos) ?? 0 : 0;
+        bool hasPosition = p.TryGetValue("Position", out var pos);
+        double position = hasPosition ? Number(pos) ?? 0 : 0;
+        if (state.IsPlaying && length > 0 && (!hasPosition || position <= 0))
+        {
+            var freshPos = await _bus.GetAsync(found.Name, ObjectPath, Player, "Position").ConfigureAwait(false);
+            if (freshPos is { } fp && Number(fp) is { } posVal && posVal > 0)
+                position = posVal;
+        }
         if (length > 0)
             state.Timeline = new MediaTimeline(TimeSpan.FromMilliseconds(position / 1000), TimeSpan.FromMilliseconds(length / 1000), DateTimeOffset.Now);
 

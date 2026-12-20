@@ -1,4 +1,5 @@
 // The Dynamic Notch's logic: which events become which activities, what shows first, settings and springs.
+import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:holm_mobile/notch/activities.dart';
 import 'package:holm_mobile/notch/settings.dart';
@@ -507,5 +508,96 @@ void main() {
     c.focus(second);
     expect(c.primary!.kind, ActivityKind.music);
     c.dispose();
+  });
+
+  group('media cover art updates', () {
+    final redPng = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC');
+    final bluePng = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC');
+
+    Map<String, Object?> mediaEvent(String artKey, {Object? art}) => {
+          'type': 'media',
+          'active': true,
+          'package': 'com.spotify.music',
+          'app': 'Spotify',
+          'title': artKey,
+          'artist': 'Artist',
+          'playing': true,
+          'artKey': artKey,
+          'art': art,
+        };
+
+    testWidgets('switching to a new song with art: null immediately clears old art and cover', (tester) async {
+      final c = NotchController();
+      await tester.runAsync(() async {
+        c.handle(mediaEvent('song-a', art: redPng));
+        expect(c.art, redPng);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(c.cover, isNotNull);
+
+        c.handle(mediaEvent('song-b', art: null));
+        expect(c.art, isNull);
+        expect(c.cover, isNull);
+
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(c.art, isNull);
+        expect(c.cover, isNull);
+      });
+      c.dispose();
+    });
+
+    testWidgets('late-arriving art for the same artKey sets art and cover', (tester) async {
+      final c = NotchController();
+      await tester.runAsync(() async {
+        c.handle(mediaEvent('song-a', art: redPng));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(c.cover, isNotNull);
+
+        c.handle(mediaEvent('song-b', art: null));
+        expect(c.art, isNull);
+        expect(c.cover, isNull);
+
+        c.handle(mediaEvent('song-b', art: bluePng));
+        expect(c.art, bluePng);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(c.cover, isNotNull);
+        expect(c.cover!.accent.b, greaterThan(c.cover!.accent.r));
+      });
+      c.dispose();
+    });
+
+    testWidgets('updated art bytes for the same artKey replace stale art and recompute cover', (tester) async {
+      final c = NotchController();
+      await tester.runAsync(() async {
+        c.handle(mediaEvent('song-b', art: redPng));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        final firstCover = c.cover;
+        expect(firstCover, isNotNull);
+        expect(firstCover!.accent.r, greaterThan(firstCover.accent.b));
+
+        c.handle(mediaEvent('song-b', art: bluePng));
+        expect(c.art, bluePng);
+        expect(c.cover, isNull);
+
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(c.cover, isNotNull);
+        expect(c.cover!.accent.b, greaterThan(c.cover!.accent.r));
+      });
+      c.dispose();
+    });
+
+    testWidgets('stale async cover decode does not overwrite newer art for the same artKey', (tester) async {
+      final c = NotchController();
+      await tester.runAsync(() async {
+        // Dispatch red then blue back-to-back before the red CoverColors.of completes.
+        c.handle(mediaEvent('song-b', art: redPng));
+        c.handle(mediaEvent('song-b', art: bluePng));
+        expect(c.art, bluePng);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(c.art, bluePng);
+        expect(c.cover, isNotNull);
+        expect(c.cover!.accent.b, greaterThan(c.cover!.accent.r));
+      });
+      c.dispose();
+    });
   });
 }

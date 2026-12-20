@@ -5,7 +5,7 @@ Holm uses:
 
 | What | Holm uses | HolyNotch server |
 | --- | --- | --- |
-| **Account** (sign-in, synced settings, profile, friends, achievements) | Firebase Auth + Firestore (Google) | `/v1/accounts:*`, `/v1/token`, `/v1/projects/…/documents/…`: the same REST subset, so the apps only changed their base URL |
+| **Account** (sign-in, synced settings, profile, friends, achievements, recovery/email password reset) | Firebase Auth + Firestore (Google) | `/v1/accounts:*`, `/v1/token`, `/v1/projects/…/documents/…`: the same REST subset, so the apps only changed their base URL |
 | **Friend inboxes** (chat, requests, invites, presence, file offers) | `relay.holmnotch.ch` (Cloudflare Worker, `relay/`) | `POST /<topic>`, `GET /<topic>/json?poll=1`, `GET /<topic>/ws`: the same protocol |
 | **Transfers** (Beam codes, files to friends and your phone, screen streams) | `transit.magic-wormhole.io:4001` | TCP port 4001: the same transit protocol |
 | **Admin page** | `relay.holmnotch.ch/admin` | `/admin`: online now, active inboxes, notes per day, accounts, transfers |
@@ -40,6 +40,24 @@ It creates the `holynotch` user, `/opt/holynotch`, `/var/lib/holynotch` (the SQL
 certificate, and opens TCP 4001 in ufw. Running it again updates the code and keeps the database and settings.
 
 The admin key: `sudo grep ADMIN_KEY /etc/holynotch.env`. Use a long random value. Logs: `journalctl -u holynotch -f`.
+
+## Password reset (SMTP)
+
+Accounts get a client-generated **Recovery Code** (`HN-REC-XXXX-XXXX-XXXX-XXXX-XXXX`) that can reset a forgotten
+password while keeping all encrypted synced data intact.
+
+As an optional fallback when a user loses both their password and recovery code, configure SMTP in `/etc/holynotch.env`
+to enable 6-digit email reset codes (15-minute expiry, max 5 wrong attempts). Resetting via email clears cloud-synced
+data because old ciphertext cannot be opened without the old password or recovery code; each device keeps its local data.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SMTP_HOST` | *(empty)* | SMTP server hostname (required for email reset; returns `503 SMTP_NOT_CONFIGURED` when unset) |
+| `SMTP_PORT` | `587` | `465` uses implicit TLS; other ports (e.g. `587`) require `STARTTLS` |
+| `SMTP_USER` | *(empty)* | SMTP username (required) |
+| `SMTP_PASS` | *(empty)* | SMTP password (required) |
+| `SMTP_FROM` | `HolyNotch <noreply@elifox.ch>` | `From` header and envelope sender |
+| `SMTP_EHLO` | `holynotch.elifox.ch` | Hostname sent in `EHLO` |
 
 ## Security limits
 
