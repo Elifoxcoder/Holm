@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -13,8 +14,8 @@ using WinNotch.Account;
 namespace Holm.App;
 
 /// <summary>
-/// The Holm account in the Holm window: what it keeps and how (the privacy statement), signing up or in, and once
-/// signed in the sync's state, Sync now, Sign out and Delete account. Holm works the same without an account.
+/// The Holm account in the Holm window: what it keeps and how (the privacy statement), a two-mode sign-in or
+/// account-creation flow, and once signed in the sync's state, Sync now, Sign out and Delete account.
 /// </summary>
 internal sealed class AccountPage : HubView
 {
@@ -42,6 +43,8 @@ internal sealed class AccountPage : HubView
     readonly Action? _notNow;
     readonly Border _host = new();
     CancellationTokenSource? _busy;
+    bool _createMode;
+    string _draftEmail = "";
 
     /// <param name="account">Null when this build has no account service.</param>
     /// <param name="settings">Remembers whether the sign-in card was closed with its cross.</param>
@@ -69,7 +72,11 @@ internal sealed class AccountPage : HubView
         {
             content.Children.Add(Card(Words(L10n.T("The HolyNotch account isn't part of this build."), dim: true)));
         }
-        else if (_account.SignedIn) SignedIn(content, _account);
+        else if (_account.SignedIn)
+        {
+            _draftEmail = "";
+            SignedIn(content, _account);
+        }
         // The first-start offer always shows the whole form; its cross is "Not now".
         else if (_settings.AccountHidden && _notNow == null) Hidden(content);
         else SignedOut(content, _account);
@@ -80,6 +87,13 @@ internal sealed class AccountPage : HubView
     {
         _settings.AccountHidden = hidden;
         _settings.Save();
+        Render();
+    }
+
+    void SwitchMode(bool createMode)
+    {
+        if (_createMode == createMode) return;
+        _createMode = createMode;
         Render();
     }
 
@@ -115,7 +129,7 @@ internal sealed class AccountPage : HubView
         return cross;
     }
 
-    // ───────────── Signed out: the privacy statement and the form ─────────────
+    // ───────────── Signed out: two-mode Sign in / Create account form ─────────────
 
     void SignedOut(StackPanel content, AccountService account)
     {
@@ -127,28 +141,106 @@ internal sealed class AccountPage : HubView
         heading.Children.Add(cross);
         form.Children.Add(heading);
         form.Children.Add(Words(L10n.T("Sign in to sync settings, profile, friends and achievements."), dim: true));
-        var email = HubTheme.Field("Email");
-        var password = HubTheme.Field(L10n.T("Password (at least 10 characters)"));
-        password.PasswordChar = '•';
-        var repeat = HubTheme.Field(L10n.T("Password again (new account only)"));
-        repeat.PasswordChar = '•';
-        var agree = new CheckBox { Content = L10n.T("I have read what the account keeps (below) and agree"), Foreground = Look.Ink };
+        form.Children.Add(ModeSwitcher(_createMode, SwitchMode));
+
+        var email = HubTheme.Field(L10n.T("Email"));
+        email.Text = _draftEmail;
+        email.TextChanged += (_, _) => _draftEmail = email.Text ?? "";
+
+        var (passwordWrap, password) = PasswordField(L10n.T(_createMode ? "Password (at least 10 characters)" : "Password"));
+        form.Children.Add(email);
+        form.Children.Add(passwordWrap);
+
+        TextBox? repeat = null;
+        CheckBox? agree = null;
+        TextBlock? lengthHint = null;
+        TextBlock? mismatchHint = null;
+
+        if (_createMode)
+        {
+            lengthHint = new TextBlock { Text = L10n.T("At least 10 characters"), FontSize = 11.5, Foreground = HubTheme.Dim, Margin = new Thickness(4, -4, 0, 0) };
+            form.Children.Add(lengthHint);
+
+            var (repeatWrap, repeatBox) = PasswordField(L10n.T("Confirm password"));
+            repeat = repeatBox;
+            form.Children.Add(repeatWrap);
+
+            mismatchHint = new TextBlock { FontSize = 11.5, IsVisible = false, Margin = new Thickness(4, -4, 0, 0) };
+            form.Children.Add(mismatchHint);
+
+            agree = new CheckBox { Content = L10n.T("I have read what the account keeps (below) and agree"), Foreground = Look.Ink };
+            form.Children.Add(agree);
+
+            void UpdateCreateHints()
+            {
+                string pass = password.Text ?? "";
+                string conf = repeat.Text ?? "";
+                if (pass.Length == 0)
+                {
+                    lengthHint.Text = L10n.T("At least 10 characters");
+                    lengthHint.Foreground = HubTheme.Dim;
+                }
+                else if (pass.Length < MinPassword)
+                {
+                    lengthHint.Text = L10n.Format("{0} of {1} characters", pass.Length, MinPassword);
+                    lengthHint.Foreground = HubTheme.Gold;
+                }
+                else
+                {
+                    lengthHint.Text = L10n.T("Password length looks good");
+                    lengthHint.Foreground = HubTheme.Green;
+                }
+
+                if (conf.Length == 0)
+                {
+                    mismatchHint.IsVisible = false;
+                }
+                else if (conf != pass)
+                {
+                    mismatchHint.Text = L10n.T("Passwords do not match.");
+                    mismatchHint.Foreground = HubTheme.Red;
+                    mismatchHint.IsVisible = true;
+                }
+                else if (pass.Length >= MinPassword)
+                {
+                    mismatchHint.Text = L10n.T("Passwords match");
+                    mismatchHint.Foreground = HubTheme.Green;
+                    mismatchHint.IsVisible = true;
+                }
+                else
+                {
+                    mismatchHint.IsVisible = false;
+                }
+            }
+
+            password.TextChanged += (_, _) => UpdateCreateHints();
+            repeat.TextChanged += (_, _) => UpdateCreateHints();
+        }
+
         var message = Words("", dim: true);
         message.IsVisible = false;
-        form.Children.Add(email);
-        form.Children.Add(password);
-        form.Children.Add(repeat);
-        form.Children.Add(agree);
         form.Children.Add(message);
 
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        var signUp = HubTheme.Action(L10n.T("Create account"), primary: true);
-        var signIn = HubTheme.Action(L10n.T("Sign in"));
-        actions.Children.Add(signUp);
-        actions.Children.Add(signIn);
+        var switchToSignIn = HubTheme.Action(L10n.T("Sign in with this email"));
+        switchToSignIn.HorizontalAlignment = HorizontalAlignment.Left;
+        switchToSignIn.IsVisible = false;
+        switchToSignIn.Click += (_, _) => SwitchMode(false);
+        form.Children.Add(switchToSignIn);
+
+        var actions = new WrapPanel { Orientation = Orientation.Horizontal };
+        var submit = HubTheme.Action(L10n.T(_createMode ? "Create account" : "Sign in"), primary: true);
+        submit.Margin = new Thickness(0, 0, 10, 6);
+        actions.Children.Add(submit);
+
+        var quickSwitch = HubTheme.Action(L10n.T(_createMode ? "Already have an account? Sign in" : "New here? Create account"));
+        quickSwitch.Margin = new Thickness(0, 0, 10, 6);
+        quickSwitch.Click += (_, _) => SwitchMode(!_createMode);
+        actions.Children.Add(quickSwitch);
+
         if (_notNow != null)
         {
             var later = HubTheme.Action(L10n.T("Not now"));
+            later.Margin = new Thickness(0, 0, 0, 6);
             later.Click += (_, _) => _notNow();
             actions.Children.Add(later);
         }
@@ -178,37 +270,162 @@ internal sealed class AccountPage : HubView
         about.Children.Add(whole);
         content.Children.Add(Card(about));
 
-        void Say(string text, bool problem)
+        void Say(string text, bool problem, bool showSignInHint = false)
         {
             message.Text = text;
             message.Foreground = problem ? HubTheme.Red : HubTheme.Dim;
             message.IsVisible = text.Length > 0;
+            switchToSignIn.IsVisible = showSignInHint;
         }
 
-        async Task Run(bool create)
+        async Task Run()
         {
             string mail = email.Text?.Trim() ?? "", pass = password.Text ?? "";
             if (!mail.Contains('@') || mail.Length < 5) { Say(L10n.T("Type your email address."), true); return; }
             if (pass.Length < MinPassword) { Say(L10n.Format("The password needs at least {0} characters.", MinPassword), true); return; }
-            if (create && pass != repeat.Text) { Say(L10n.T("The two passwords aren't the same."), true); return; }
-            if (agree.IsChecked != true) { Say(L10n.T("Tick the box once you've read what the account keeps."), true); return; }
+            if (_createMode)
+            {
+                if (pass != (repeat?.Text ?? "")) { Say(L10n.T("The two passwords aren't the same."), true); return; }
+                if (agree?.IsChecked != true) { Say(L10n.T("Tick the box once you've read what the account keeps."), true); return; }
+            }
             _busy?.Cancel();
             var cts = _busy = new CancellationTokenSource();
-            signUp.IsEnabled = signIn.IsEnabled = false;
-            Say(create ? L10n.T("Creating your account…") : L10n.T("Signing in…"), false);
+            submit.IsEnabled = quickSwitch.IsEnabled = false;
+            Say(_createMode ? L10n.T("Creating your account…") : L10n.T("Signing in…"), false);
             try
             {
-                if (create) await account.SignUpAsync(mail, pass, cts.Token);
+                if (_createMode) await account.SignUpAsync(mail, pass, cts.Token);
                 else await account.SignInAsync(mail, pass, cts.Token);
                 // Changed has drawn the signed-in page already.
             }
-            catch (AccountException ex) { Say(ex.Message, true); }
+            catch (AccountException ex)
+            {
+                Say(ex.Message, true, showSignInHint: _createMode && ex.Code == "EMAIL_EXISTS");
+            }
             catch (OperationCanceledException) { }
-            finally { signUp.IsEnabled = signIn.IsEnabled = true; }
+            finally { submit.IsEnabled = quickSwitch.IsEnabled = true; }
         }
 
-        signUp.Click += async (_, _) => await Run(create: true);
-        signIn.Click += async (_, _) => await Run(create: false);
+        submit.Click += async (_, _) => await Run();
+        email.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;
+            if (!string.IsNullOrEmpty(password.Text) && (!_createMode || !string.IsNullOrEmpty(repeat?.Text)))
+                _ = Run();
+            else
+                password.Focus();
+        };
+        password.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;
+            if (_createMode && repeat != null && string.IsNullOrEmpty(repeat.Text)) repeat.Focus();
+            else _ = Run();
+        };
+        if (repeat != null)
+        {
+            repeat.KeyDown += (_, e) =>
+            {
+                if (e.Key != Key.Enter) return;
+                e.Handled = true;
+                _ = Run();
+            };
+        }
+    }
+
+    static Border ModeSwitcher(bool createMode, Action<bool> onSelect)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 4 };
+        var signInBtn = SegmentButton(L10n.T("Sign in"), !createMode, () => onSelect(false));
+        var createBtn = SegmentButton(L10n.T("Create account"), createMode, () => onSelect(true));
+        Grid.SetColumn(createBtn, 1);
+        grid.Children.Add(signInBtn);
+        grid.Children.Add(createBtn);
+        return new Border
+        {
+            Background = Look.Aero ? HubTheme.Line : Look.InkA(0x14),
+            CornerRadius = new CornerRadius(Look.Prism ? 16 : HubTheme.Round(9)),
+            Padding = new Thickness(3),
+            Child = grid,
+        };
+    }
+
+    static Button SegmentButton(string label, bool active, Action onClick)
+    {
+        IBrush bg = active ? HubTheme.ActionFill : Brushes.Transparent;
+        IBrush fg = active ? HubTheme.OnAccent : HubTheme.Dim;
+        var button = new Button
+        {
+            Content = label,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            MinHeight = 30,
+            Padding = new Thickness(10, 5),
+            FontSize = 12.5,
+            FontWeight = active ? FontWeight.SemiBold : FontWeight.Medium,
+            CornerRadius = new CornerRadius(Look.Prism ? 14 : HubTheme.Round(7)),
+            BorderThickness = new Thickness(0),
+            Background = bg,
+            Foreground = fg,
+            Cursor = new Cursor(StandardCursorType.Hand),
+        };
+        foreach (string state in new[] { "PointerOver", "Pressed", "Disabled" })
+        {
+            button.Resources["ButtonBackground" + state] = active ? bg : Look.InkA(0x0E);
+            button.Resources["ButtonForeground" + state] = fg;
+            button.Resources["ButtonBorderBrush" + state] = Brushes.Transparent;
+        }
+        button.Click += (_, _) => onClick();
+        return button;
+    }
+
+    static (Control Wrapper, TextBox Box) PasswordField(string hint)
+    {
+        var box = HubTheme.Field(hint);
+        box.PasswordChar = '•';
+        box.Padding = new Thickness(10, 7, 36, 7);
+
+        var glyph = HubTheme.Glyph("", 13, HubTheme.Dim);
+        var toggle = new Button
+        {
+            Width = 26,
+            Height = 26,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0, 0, 5, 0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(HubTheme.Round(6)),
+            Focusable = false,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Content = glyph,
+        };
+        foreach (string state in new[] { "PointerOver", "Pressed", "Disabled" })
+        {
+            toggle.Resources["ButtonBackground" + state] = Look.InkA(0x14);
+            toggle.Resources["ButtonBorderBrush" + state] = Brushes.Transparent;
+        }
+        ToolTip.SetTip(toggle, L10n.T("Show password"));
+
+        bool revealed = false;
+        toggle.Click += (_, _) =>
+        {
+            revealed = !revealed;
+            box.PasswordChar = revealed ? '\0' : '•';
+            glyph.Text = revealed ? "" : "";
+            glyph.Foreground = revealed ? Look.Ink : HubTheme.Dim;
+            ToolTip.SetTip(toggle, L10n.T(revealed ? "Hide password" : "Show password"));
+        };
+
+        var panel = new Panel();
+        panel.Children.Add(box);
+        panel.Children.Add(toggle);
+        return (panel, box);
     }
 
     // ───────────── Signed in ─────────────
@@ -217,7 +434,7 @@ internal sealed class AccountPage : HubView
     {
         var top = new StackPanel { Spacing = 6 };
         top.Children.Add(new TextBlock { Text = account.Email ?? L10n.T("Signed in"), FontSize = 17, FontWeight = FontWeight.SemiBold });
-        string state = account.Syncing ? "Syncing…"
+        string state = account.Syncing ? L10n.T("Syncing…")
             : account.Problem is { } problem ? problem
             : account.LastSync is { } at ? L10n.T("Synced ") + at.LocalDateTime.ToString("d MMM, HH:mm", CultureInfo.CurrentCulture)
             : L10n.T("Not synced yet");
@@ -226,15 +443,18 @@ internal sealed class AccountPage : HubView
         top.Children.Add(status);
         top.Children.Add(Words(L10n.T("Syncs settings, profile, friends and achievements. Data is encrypted before upload."), dim: true));
 
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 8, 0, 0) };
-        var sync = HubTheme.Action(L10n.T("Sync now"), primary: true);
+        var actions = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+        var sync = HubTheme.Action(L10n.T(account.Problem != null ? "Retry sync" : "Sync now"), primary: true);
+        sync.Margin = new Thickness(0, 0, 10, 4);
         sync.IsEnabled = !account.Syncing;
         sync.Click += async (_, _) => await account.SyncAsync(CancellationToken.None);
         var signOut = HubTheme.Action(L10n.T("Sign out"));
+        signOut.Margin = new Thickness(0, 0, 10, 4);
         signOut.Click += (_, _) => Ask(L10n.T("Sign out?"),
             L10n.T("Sync stops here. Local and account data stay saved."),
             (L10n.T("Cancel"), () => { }), (L10n.T("Sign out"), account.SignOut));
         var delete = HubTheme.Action(L10n.T("Delete account…"));
+        delete.Margin = new Thickness(0, 0, 0, 4);
         delete.Foreground = HubTheme.Red;
         delete.Click += (_, _) => Ask(L10n.T("Delete your HolyNotch account?"),
             L10n.T("Permanently deletes the account. Each device keeps its local data."),

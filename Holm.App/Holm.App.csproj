@@ -32,6 +32,9 @@
     <EmbeddedResource Include="Localization/*.json" LogicalName="Holm.%(Filename)%(Extension)" />
     <AssemblyMetadata Include="ReleaseIsland" Value="$(ReleaseIsland)" />
   </ItemGroup>
+  <ItemGroup Condition="'$(HolmWindows)' != 'true' and Exists('../docs/icon.png')">
+    <EmbeddedResource Include="../docs/icon.png" LogicalName="Holm.App.icon.png" />
+  </ItemGroup>
 
   <!-- With concurrent GC off, .NET's workstation GC drops its 6 MB cap on the gen0 budget and sizes it from the CPU's
        L3 cache instead, so a big-cache CPU let Holm grow tens of MB of garbage before the first collection. 4 MB keeps

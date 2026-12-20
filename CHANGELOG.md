@@ -6,7 +6,8 @@
 
 - **Upstream Holm 2.9.2–2.10.1 merge (Skomer):** integrated upstream Holm 2.6.0–2.10.1 features while keeping HolyNotch server infrastructure (`holynotch.62-83-85-236.sslip.io`), Android companion (`mobile/`), KLIPY GIFs, Extranet, Ämtli, and `HN-XXXX-XXXX` invite codes.
 - **Cursor usage & GitHub Copilot quotas (Holm 2.10.0):** Cursor's included usage (Auto and Composer, API models) with reset date, and GitHub Copilot premium/free quotas appear in the AI page and closed-notch rings.
-- **Linux: volume/media keys & approximate weather location:** *Replaces the system volume and media pop-ups* works on X11 as well, and GeoClue city-level weather location works automatically.
+- **Linux: automatic app-menu registration & X11/GeoClue updates:** HolyNotch registers its `.desktop` entry and icon automatically in `$XDG_DATA_HOME/applications/holynotch.desktop` on startup (skipping test/read-only runs), *Replaces the system volume and media pop-ups* works on X11 as well, and GeoClue city-level weather location works automatically.
+- **Redesigned account Sign in & Create account UX (Desktop & Mobile):** two-mode segmented switcher separating sign-in and account registration, show/hide password eye toggles, live password length & match feedback, streamlined `EMAIL_EXISTS` sign-in switching, and clearer account sync controls.
 
 ### Security
 

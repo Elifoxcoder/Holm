@@ -216,8 +216,32 @@ public sealed partial class NotchWindow : Window
         Program.WakeRunningInstance = () => Dispatcher.UIThread.Post(OpenSettings);
         if (Program.JustInstalled)
             DispatcherTimer.RunOnce(() => ShowPeek("", L10n.T("HolyNotch installed"), L10n.T("In Start Menu & Desktop"), GreenBrush, seconds: 5), TimeSpan.FromMilliseconds(600));
+#if !HOLM_WINDOWS
+        if (OperatingSystem.IsLinux() && !AppSettings.ReadOnly)
+            _ = System.Threading.Tasks.Task.Run(RegisterLinuxDesktopEntry);
+#endif
         StartSelfTest();
     }
+
+#if !HOLM_WINDOWS
+    static void RegisterLinuxDesktopEntry()
+    {
+        if (!OperatingSystem.IsLinux() || AppSettings.ReadOnly) return;
+        byte[]? icon = null;
+        try
+        {
+            using var stream = typeof(App).Assembly.GetManifestResourceStream("Holm.App.icon.png");
+            if (stream != null)
+            {
+                using var ms = new System.IO.MemoryStream();
+                stream.CopyTo(ms);
+                icon = ms.ToArray();
+            }
+        }
+        catch { }
+        Holm.Platform.Linux.LinuxDesktopEntry.EnsureRegistered(icon);
+    }
+#endif
 
     protected override void OnClosed(EventArgs e)
     {

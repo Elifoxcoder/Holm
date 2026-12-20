@@ -1161,5 +1161,17 @@
   "Dev": "Dev",
   "Admin": "Admin",
   "Holm developer, checked by their key": "Holm-Entwickler, dur de Schlüssel bestätigt",
-  "Holm admin, checked by their key": "Holm-Admin, dur de Schlüssel bestätigt"
+  "Holm admin, checked by their key": "Holm-Admin, dur de Schlüssel bestätigt",
+  "Email": "E-Mail",
+  "Show password": "Passwort zeige",
+  "Hide password": "Passwort verstecke",
+  "At least 10 characters": "Mindeschtens 10 Zeiche",
+  "{0} of {1} characters": "{0} vo {1} Zeiche",
+  "Password length looks good": "Passwortlängi passt",
+  "Passwords match": "Passwörter stimmed überii",
+  "New here? Create account": "Neu da? Konto eröffne",
+  "Already have an account? Sign in": "Scho es Konto? Aamälde",
+  "Sign in with this email": "Mit däre E-Mail aamälde",
+  "Retry sync": "Sync nomal probiere",
+  "Syncing…": "Synchronisiert …"
 }
