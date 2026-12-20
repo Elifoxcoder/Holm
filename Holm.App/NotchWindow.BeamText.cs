@@ -26,6 +26,7 @@ namespace Holm.App;
 public sealed partial class NotchWindow
 {
     static string TextInbox => SecurityGuards.GetPrivateTempDirectory("Text").TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+    static string BeamTempFolder => SecurityGuards.GetPrivateTempDirectory("Beam");
     const string LaterGlyph = ""; // a clock
     string? _pickText; // the text file the share view was opened for
     readonly DispatcherTimer _laterTick = new(), _laterSoon = new() { Interval = TimeSpan.FromSeconds(30) };
@@ -61,8 +62,7 @@ public sealed partial class NotchWindow
         string path;
         try
         {
-            string beamTemp = SecurityGuards.GetPrivateTempDirectory("Beam");
-            using var stream = SecurityGuards.CreatePrivateTempFile(beamTemp, ".txt", out path, prefix: "beam-");
+            using var stream = SecurityGuards.CreatePrivateTempFile(BeamTempFolder, ".txt", out path, prefix: "beam-");
             byte[] utf8 = new UTF8Encoding(false).GetBytes(text);
             stream.Write(utf8, 0, utf8.Length);
         }
@@ -99,7 +99,7 @@ public sealed partial class NotchWindow
 
     static void ForgetBeamTemp(string path)
     {
-        FolderPack.Forget(new[] { path }, SecurityGuards.GetPrivateTempDirectory("Beam"));
+        FolderPack.Forget(new[] { path }, BeamTempFolder);
         FolderPack.Forget(new[] { path }, FolderPack.TempFolder);
     }
 

@@ -309,7 +309,7 @@ internal sealed class AccountPage : HubView
         submit.Click += async (_, _) => await Run();
         email.KeyDown += (_, e) =>
         {
-            if (e.Key != Key.Enter) return;
+            if (e.Key != Avalonia.Input.Key.Enter) return;
             e.Handled = true;
             if (!string.IsNullOrEmpty(password.Text) && (!_createMode || !string.IsNullOrEmpty(repeat?.Text)))
                 _ = Run();
@@ -318,7 +318,7 @@ internal sealed class AccountPage : HubView
         };
         password.KeyDown += (_, e) =>
         {
-            if (e.Key != Key.Enter) return;
+            if (e.Key != Avalonia.Input.Key.Enter) return;
             e.Handled = true;
             if (_createMode && repeat != null && string.IsNullOrEmpty(repeat.Text)) repeat.Focus();
             else _ = Run();
@@ -327,7 +327,7 @@ internal sealed class AccountPage : HubView
         {
             repeat.KeyDown += (_, e) =>
             {
-                if (e.Key != Key.Enter) return;
+                if (e.Key != Avalonia.Input.Key.Enter) return;
                 e.Handled = true;
                 _ = Run();
             };

@@ -80,6 +80,8 @@ internal sealed class AccountService : IDisposable
     public DateTimeOffset? LastSync => _file.LastSync is long t and > 0 ? DateTimeOffset.FromUnixTimeSeconds(t) : null;
     /// <summary>Why the last sync failed, in words for the person; null when it worked.</summary>
     public string? Problem { get; private set; }
+    /// <summary>Whether an identity-choice prompt between local and account friend keys is pending.</summary>
+    public bool IdentityPending => _identityAsked;
 
     static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
