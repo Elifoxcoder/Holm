@@ -104,6 +104,12 @@ internal sealed partial class FriendsService : IDisposable
     public event Action? ListChanged;
     /// <summary>Another device of this account came, left or got a new name (UI thread).</summary>
     public event Action? OwnDevicesChanged;
+    /// <summary>A chat message from a friend: its id, text and when it was sent (Unix time; UI thread).</summary>
+    public event Action<Friend, string, string, long>? ChatReceived;
+    /// <summary>A GIF from a friend: the message's id, the GIF's link and when it was sent (UI thread).</summary>
+    public event Action<Friend, string, string, long>? GifReceived;
+    /// <summary>A friend reacted to a chat message: its id and the emoji, or null when they took it away (UI thread).</summary>
+    public event Action<Friend, string, string?>? ReactionReceived;
     /// <summary>Our phone says what's happening on it, for the notch. On the UI thread.</summary>
     public event Action<OwnDevice, PhoneStatus>? PhoneStatusReceived;
     /// <summary>Another device of this account synced a non-private clipboard text (UI thread).</summary>
@@ -1051,6 +1057,7 @@ internal sealed partial class FriendsService : IDisposable
         {
             case FriendNoteKind.Device when liveAge <= FreshSeconds:
                 if (_devices.Saw(id, note.From, DateTime.UtcNow, isPhone: note.IsPhone == true)) OwnDevicesChanged?.Invoke();
+                long now = Now;
                 if (note.Query == true && now - _lastDeviceReplyAt >= DeviceQueryReplyCooldownSeconds)
                 {
                     _lastDeviceReplyAt = now;
