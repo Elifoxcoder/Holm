@@ -706,7 +706,7 @@ public static class FriendNotes
             }
             return note;
         }
-        catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException or ArgumentException or AsnContentException) { return null; }
+        catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException or ArgumentException or AsnContentException or PlatformNotSupportedException) { return null; }
         finally
         {
             if (shared != null) CryptographicOperations.ZeroMemory(shared);
