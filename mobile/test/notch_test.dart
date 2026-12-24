@@ -1,7 +1,9 @@
 // The Dynamic Notch's logic: which events become which activities, what shows first, settings and springs.
 import 'dart:convert';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:holm_mobile/notch/activities.dart';
+import 'package:holm_mobile/notch/notch_view.dart';
 import 'package:holm_mobile/notch/settings.dart';
 import 'package:holm_mobile/notch/spring.dart';
 import 'package:holm_mobile/update.dart';
@@ -597,6 +599,172 @@ void main() {
         expect(c.cover, isNotNull);
         expect(c.cover!.accent.b, greaterThan(c.cover!.accent.r));
       });
+      c.dispose();
+    });
+  });
+
+  group('notification banner camera clearance', () {
+    test('bannerShape reserves camera cutout height above content', () {
+      const s = NotchSettings(closed: NotchGeometry(width: 124, height: 40, radius: 20, y: 12));
+      final band = bannerCameraBand(s);
+      final g = bannerShape(s);
+      expect(band, greaterThan(s.closed.height));
+      expect(g.y, s.closed.y);
+      expect(g.height, greaterThan(band + 40));
+    });
+
+    testWidgets('notification banner renders title and message strictly below camera cutout', (tester) async {
+      const s = NotchSettings(closed: NotchGeometry(width: 124, height: 38, radius: 19, y: 10));
+      final c = NotchController()..setSettings(s);
+      c.handle({
+        ...notification('wa1', pkg: 'com.whatsapp'),
+        'title': 'Lena',
+        'text': 'Bist du gleich da?',
+      });
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SizedBox(width: 400, height: 220, child: NotchStage(c)),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      final cameraBottom = s.closed.y + s.closed.height;
+      final titleTop = tester.getTopLeft(find.text('Lena')).dy;
+      final bodyTop = tester.getTopLeft(find.text('Bist du gleich da?')).dy;
+      expect(titleTop, greaterThanOrEqualTo(cameraBottom));
+      expect(bodyTop, greaterThan(titleTop));
+      c.dispose();
+    });
+  });
+
+  group('Bluetooth alert filtering', () {
+    test('bluetoothNotices setting defaults to active and survives JSON', () {
+      expect(const NotchSettings().bluetoothNotices, BluetoothNoticeMode.active);
+      for (final mode in BluetoothNoticeMode.values) {
+        final back = NotchSettings.fromJsonString(NotchSettings(bluetoothNotices: mode).toJsonString());
+        expect(back.bluetoothNotices, mode);
+      }
+      expect(NotchSettings.fromJsonString('{"btMode":"unknown"}').bluetoothNotices, BluetoothNoticeMode.active);
+    });
+
+    test('active mode blocks nearby phone/BLE/ACL spam and Android Bluetooth notices, allows active paired audio', () {
+      final c = NotchController();
+
+      // Unbonded nearby phone ACL handshake: ignored.
+      c.handle({
+        'type': 'bluetooth',
+        'connected': true,
+        'name': 'Max Handy',
+        'address': 'AA:BB:CC:DD:EE:01',
+        'audio': false,
+        'profile': false,
+        'bonded': false,
+        'phone': true,
+        'bleOnly': false,
+      });
+      expect(c.visible, isEmpty);
+
+      // Bonded BLE background ping: ignored.
+      c.handle({
+        'type': 'bluetooth',
+        'connected': true,
+        'name': 'Galaxy Watch',
+        'address': 'AA:BB:CC:DD:EE:02',
+        'audio': false,
+        'profile': false,
+        'bonded': true,
+        'phone': false,
+        'bleOnly': true,
+      });
+      expect(c.visible, isEmpty);
+
+      // Android system Bluetooth notification ("Mit xxxx handy verbunden"): ignored even with systemNotices on.
+      c.setSettings(const NotchSettings(systemNotices: true, bluetoothNotices: BluetoothNoticeMode.active));
+      c.handle({
+        ...notification('bt-sys', pkg: 'com.android.bluetooth'),
+        'title': 'Bluetooth',
+        'text': 'Mit Max Handy verbunden',
+      });
+      c.handle({
+        ...notification('bt-samsung', pkg: 'com.samsung.android.beaconmanager'),
+        'title': 'Gerät in der Nähe',
+        'text': 'Mit Max Handy verbunden',
+      });
+      expect(c.visible, isEmpty);
+
+      // Quick Share notification still works (not blocked as Bluetooth spam).
+      c.handle({
+        ...notification('qs-1', pkg: 'com.google.android.gms'),
+        'title': 'Quick Share',
+        'text': 'Datei empfangen',
+      });
+      expect(c.primary?.kind, ActivityKind.quickShare);
+      c.dismiss(c.primary!);
+
+      // Active paired audio profile connection: shown!
+      c.handle({
+        'type': 'bluetooth',
+        'connected': true,
+        'name': 'Galaxy Buds',
+        'address': 'AA:BB:CC:DD:EE:03',
+        'audio': true,
+        'profile': true,
+        'bonded': true,
+        'phone': false,
+        'bleOnly': false,
+      });
+      expect(c.primary?.kind, ActivityKind.bluetooth);
+      expect(c.primary?.title, 'Galaxy Buds');
+      c.dispose();
+    });
+
+    test('paired mode allows bonded classic non-phone devices but still blocks phones and BLE pings', () {
+      final c = NotchController()..setSettings(const NotchSettings(bluetoothNotices: BluetoothNoticeMode.paired));
+
+      c.handle({
+        'type': 'bluetooth',
+        'connected': true,
+        'name': 'Anderes Handy',
+        'address': '11:22:33:44:55:01',
+        'audio': false,
+        'profile': false,
+        'bonded': true,
+        'phone': true,
+        'bleOnly': false,
+      });
+      expect(c.visible, isEmpty);
+
+      c.handle({
+        'type': 'bluetooth',
+        'connected': true,
+        'name': 'Xbox Controller',
+        'address': '11:22:33:44:55:02',
+        'audio': false,
+        'profile': false,
+        'bonded': true,
+        'phone': false,
+        'bleOnly': false,
+      });
+      expect(c.primary?.kind, ActivityKind.bluetooth);
+      expect(c.primary?.title, 'Xbox Controller');
+      c.dispose();
+    });
+
+    test('all mode allows raw ACL events and deduplicates ACL + profile for the same device', () {
+      final c = NotchController()..setSettings(const NotchSettings(bluetoothNotices: BluetoothNoticeMode.all));
+      c.handle({
+        'type': 'bluetooth',
+        'connected': true,
+        'name': 'Max Handy',
+        'address': '22:33:44:55:66:01',
+        'audio': false,
+        'profile': false,
+        'bonded': false,
+        'phone': true,
+        'bleOnly': false,
+      });
+      expect(c.primary?.kind, ActivityKind.bluetooth);
+      expect(c.primary?.title, 'Max Handy');
       c.dispose();
     });
   });

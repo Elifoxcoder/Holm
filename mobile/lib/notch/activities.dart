@@ -149,6 +149,8 @@ class NotchController extends ChangeNotifier {
   ({String title, String detail, bool ready})? extranet;
   /// The last level of each pair of headphones (name → %).
   final Map<String, int> headphones = {};
+  /// Recent Bluetooth alerts (deviceKey → connected state & timestamp) to deduplicate ACL + profile bursts.
+  final Map<String, ({bool connected, DateTime at})> _recentBtAlerts = {};
   /// The open volume notch: each stream's level (media, ring, notification, alarm, call), 0..1.
   Map<String, double> volumes = const {};
 
@@ -567,16 +569,20 @@ class NotchController extends ChangeNotifier {
         vpnOn = e['active'] == true;
         _tellPcState();
       case 'bluetooth':
-        bluetoothName = e['connected'] == true ? (e['name'] as String? ?? 'Bluetooth') : null;
+        final btAllowed = _shouldShowBluetoothEvent(e);
+        final btConnected = e['connected'] == true;
         final btName = e['name'] as String?;
-        if (e['connected'] == true && btName != null && (e['audio'] == true || looksLikeEarbuds(btName))) {
+        if (btAllowed) {
+          bluetoothName = btConnected ? (btName ?? 'Bluetooth') : (bluetoothName == btName ? null : bluetoothName);
+        }
+        if (btAllowed && btConnected && btName != null && (e['audio'] == true || looksLikeEarbuds(btName))) {
           _budsName = btName;
-        } else if (e['connected'] != true && btName == _budsName) {
+        } else if (!btConnected && btName != null && btName == _budsName && (btAllowed || e['profile'] != false)) {
           _budsName = null;
           budsLeft = budsRight = budsCase = null;
         }
         _updateBuds();
-        _tellPcState();
+        if (btAllowed) _tellPcState();
       case 'dnd':
         dnd = e['on'] == true;
         _tellPcState();
@@ -687,7 +693,8 @@ class NotchController extends ChangeNotifier {
           bt.level = level;
           bt.until = DateTime.now().add(const Duration(seconds: 3));
           notifyListeners();
-        } else if (!known) {
+        } else if (!known &&
+            (settings.bluetoothNotices == BluetoothNoticeMode.all || _budsName == name || bluetoothName == name)) {
           _alert(NotchActivity('bt', ActivityKind.bluetooth, show: const Duration(seconds: 3))
             ..on = true
             ..title = name
@@ -722,8 +729,14 @@ class NotchController extends ChangeNotifier {
           ..on = on
           ..title = on ? 'Wi-Fi connected' : 'Wi-Fi disconnected');
       case 'bluetooth':
+        if (!_shouldShowBluetoothEvent(e)) break;
         final on = e['connected'] == true;
         final name = e['name'] as String?;
+        final dedupKey = (e['address'] as String?) ?? name ?? 'bt';
+        final now = DateTime.now();
+        final prev = _recentBtAlerts[dedupKey];
+        if (prev != null && prev.connected == on && now.difference(prev.at) < const Duration(seconds: 6)) break;
+        _recentBtAlerts[dedupKey] = (connected: on, at: now);
         _alert(NotchActivity('bt', ActivityKind.bluetooth, show: const Duration(seconds: 3))
           ..on = on
           ..title = name ?? 'Bluetooth'
@@ -1006,6 +1019,10 @@ class NotchController extends ChangeNotifier {
     }
     if (ongoing || initial) return;
     if (((e['importance'] as int?) ?? 3) < 3) return; // silent ones stay in the shade
+    if (settings.bluetoothNotices != BluetoothNoticeMode.all &&
+        isBluetoothSystemNotice(pkg, title, text, e['channel'] as String?)) {
+      return;
+    }
     if (!settings.systemNotices && isSystemNotice(pkg, category)) return; // battery saver and the like
     final reminder = category == 'reminder' || category == 'event' || category == 'alarm';
     final kind = reminder ? ActivityKind.reminder : ActivityKind.notification;
@@ -1057,10 +1074,69 @@ class NotchController extends ChangeNotifier {
         (channel.contains('screen_record') || channel.contains('screenrecord') || t.contains('record') || t.contains('aufnahme') || t.contains('aufzeichn'));
   }
 
+  /// Decides whether a native Bluetooth connection event should alert according to [NotchSettings.bluetoothNotices].
+  bool _shouldShowBluetoothEvent(Map<String, Object?> e) {
+    final mode = settings.bluetoothNotices;
+    if (mode == BluetoothNoticeMode.all) return true;
+    final hasMetadata = e.containsKey('profile') || e.containsKey('bonded');
+    if (!hasMetadata) {
+      return e['phone'] != true && e['bleOnly'] != true;
+    }
+    final profile = e['profile'] == true;
+    final bonded = e['bonded'] == true;
+    final phone = e['phone'] == true;
+    final bleOnly = e['bleOnly'] == true;
+    if (mode == BluetoothNoticeMode.active) {
+      return profile && bonded;
+    }
+    return (profile && bonded) || (bonded && !bleOnly && !phone);
+  }
+
+  /// Android/Samsung system Bluetooth connection notices (e.g. "Mit xxxx Handy verbunden" from Bluetooth/Nearby/Continuity)
+  /// that spam the notch even when the user did not intentionally connect to a device.
+  static bool isBluetoothSystemNotice(String pkg, String? title, String? text, String? channel) {
+    const btPackages = {
+      'com.android.bluetooth',
+      'com.google.android.bluetooth',
+      'com.samsung.android.beaconmanager',
+      'com.samsung.android.easysetup',
+      'com.samsung.android.mdx',
+      'com.samsung.android.app.continuity',
+      'com.samsung.android.mcfds',
+      'com.samsung.android.mcfserver',
+      'com.samsung.android.smartmirroring',
+    };
+    if (btPackages.contains(pkg)) return true;
+    final isSystemOrSamsung =
+        const {'android', 'com.android.systemui', 'com.android.settings', 'com.google.android.gms'}.contains(pkg) ||
+        pkg.startsWith('com.samsung.android.');
+    if (!isSystemOrSamsung) return false;
+    final hay = '${title ?? ''} ${text ?? ''} ${channel ?? ''}'.toLowerCase();
+    if (hay.contains('quick share') || hay.contains('nearby share')) return false;
+    final mentionsBt = hay.contains('bluetooth') || (channel ?? '').toLowerCase().contains('bt_');
+    final mentionsConnect = RegExp(
+      r'(verbunden|connected|verbindung|gekoppelt|paired|audio\s*switch|auto\s*switch|gerät\s+in\s+der\s+nähe|nearby\s+device)',
+      caseSensitive: false,
+    ).hasMatch(hay);
+    return mentionsBt && mentionsConnect;
+  }
+
   /// Android's own notices: battery saver, USB, "running in the background", system updates.
   static bool isSystemNotice(String pkg, String? category) =>
-      const {'android', 'com.android.systemui', 'com.android.settings', 'com.android.shell', 'com.google.android.settings.intelligence'}
-          .contains(pkg) ||
+      const {
+        'android',
+        'com.android.systemui',
+        'com.android.settings',
+        'com.android.shell',
+        'com.android.bluetooth',
+        'com.google.android.bluetooth',
+        'com.google.android.settings.intelligence',
+        'com.samsung.android.beaconmanager',
+        'com.samsung.android.easysetup',
+        'com.samsung.android.mcfds',
+        'com.samsung.android.mcfserver',
+        'com.samsung.android.lool',
+      }.contains(pkg) ||
       category == 'sys' ||
       category == 'status';
 

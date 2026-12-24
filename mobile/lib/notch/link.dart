@@ -160,6 +160,7 @@ class NotchLink {
 
   static Future<void> openAccessibility() => _system.invokeMethod('openAccessibility').catchError((_) {});
   static Future<void> openNotificationAccess() => _system.invokeMethod('openNotificationAccess').catchError((_) {});
+  static Future<void> openNotificationSettings() => _system.invokeMethod('openNotificationSettings').catchError((_) {});
   static Future<bool> bluetoothAllowed() async => (await _system.invokeMethod<bool>('bluetoothAllowed').catchError((_) => false)) ?? false;
   static Future<void> askBluetooth() => _system.invokeMethod('askBluetooth').catchError((_) {});
 }

@@ -82,6 +82,19 @@ enum NotchOutline {
   const NotchOutline(this.label);
 }
 
+/// Which Bluetooth connection alerts show in the notch.
+enum BluetoothNoticeMode {
+  /// Only active profile connections (headphones, speaker, car, input devices) on paired devices.
+  active('Active only'),
+  /// Any paired classic Bluetooth device (excluding other phones and background BLE pings).
+  paired('Paired devices'),
+  /// All Bluetooth ACL events and system Bluetooth notices Android sends.
+  all('All');
+
+  final String label;
+  const BluetoothNoticeMode(this.label);
+}
+
 /// When the notch keeps quiet: only calls, timers and alarms come through (what's already running stays).
 enum QuietMode {
   off('Never'),
@@ -119,6 +132,8 @@ class NotchSettings {
   final Map<String, String> muted;
   /// Android's own notices (battery saver, USB, system updates): off unless asked for, they come often.
   final bool systemNotices;
+  /// Which Bluetooth connections show alerts in the notch (defaults to active user connections only).
+  final BluetoothNoticeMode bluetoothNotices;
   /// An app's own colour in the notch (package → ARGB), over the built-in brand colours.
   final Map<String, int> colors;
   final QuietMode quiet;
@@ -147,6 +162,7 @@ class NotchSettings {
     this.off = const {},
     this.muted = const {},
     this.systemNotices = false,
+    this.bluetoothNotices = BluetoothNoticeMode.active,
     this.colors = const {},
     this.quiet = QuietMode.dnd,
     this.quietFrom = 22 * 60,
@@ -181,6 +197,7 @@ class NotchSettings {
     Set<ActivityKind>? off,
     Map<String, String>? muted,
     bool? systemNotices,
+    BluetoothNoticeMode? bluetoothNotices,
     Map<String, int>? colors,
     QuietMode? quiet,
     int? quietFrom,
@@ -203,6 +220,7 @@ class NotchSettings {
         off: off ?? this.off,
         muted: muted ?? this.muted,
         systemNotices: systemNotices ?? this.systemNotices,
+        bluetoothNotices: bluetoothNotices ?? this.bluetoothNotices,
         colors: colors ?? this.colors,
         quiet: quiet ?? this.quiet,
         quietFrom: quietFrom ?? this.quietFrom,
@@ -226,6 +244,7 @@ class NotchSettings {
         'off': [for (final k in off) k.name],
         'muted': muted,
         'system': systemNotices,
+        'btMode': bluetoothNotices.name,
         'colors': colors,
         'quiet': quiet.name,
         'quietFrom': quietFrom,
@@ -255,6 +274,7 @@ class NotchSettings {
         off: {for (final n in (j['off'] as List? ?? [])) ?ActivityKind.values.asNameMap()[n]},
         muted: {for (final e in ((j['muted'] as Map?) ?? {}).entries) '${e.key}': '${e.value}'},
         systemNotices: j['system'] == true,
+        bluetoothNotices: BluetoothNoticeMode.values.asNameMap()[j['btMode']] ?? d.bluetoothNotices,
         colors: {
           for (final e in ((j['colors'] as Map?) ?? {}).entries)
             if (e.value is num) '${e.key}': (e.value as num).toInt(),

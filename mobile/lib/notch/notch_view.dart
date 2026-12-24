@@ -48,11 +48,23 @@ double openHeight(NotchSettings s, NotchActivity a, NotchActivity? second, [Notc
 
 final _noController = NotchController();
 
-/// A notification banner's icon, and its corner: the icon sits concentric in the rounded corner, so its margin to the
-/// side and to the bottom is the corner's radius less its own.
-const _bannerIcon = 34.0;
-double _bannerRadius(NotchSettings s) => math.max(_bannerIcon / 2 + 10, math.min(s.open.radius, 40.0));
-double _bannerInset(double radius) => radius - _bannerIcon / 2;
+/// A notification banner's icon, and its corner: the icon sits concentric in the bottom rounded corner, so its margin
+/// to the side and to the bottom is the corner's radius less its own.
+const _bannerIcon = 36.0;
+const _bannerContentHeight = 40.0;
+double _bannerRadius(NotchSettings s) => math.max(_bannerIcon / 2 + 10, math.min(s.open.radius, 36.0));
+double _bannerInset(double radius) => math.max(12.0, radius - _bannerIcon / 2);
+
+/// Top clearance inside a notification banner so its icon and text always sit strictly below the camera cutout.
+double bannerCameraBand(NotchSettings s) => s.closed.height + 4.0;
+
+/// Banner geometry for a peeking notification: wide card whose content row starts strictly below [bannerCameraBand].
+NotchGeometry bannerShape(NotchSettings s) {
+  final r = _bannerRadius(s);
+  final inset = _bannerInset(r);
+  final h = bannerCameraBand(s) + _bannerContentHeight + inset;
+  return s.closed.copyWith(width: s.open.width - 28, height: h, radius: r);
+}
 
 /// The design of the open notch (Holm's look only; Nothing's has its own).
 NotchDesign? _design(NotchController c) => c.settings.look == NotchLook.holm ? NotchDesign.byId(c.settings.design) : null;
@@ -131,9 +143,9 @@ class _NotchStageState extends State<NotchStage> with SingleTickerProviderStateM
     return (closed, 1);
   }
 
-  /// Incoming call: iPhone-style wide rounded pill with caller photo, decline, and green accept buttons.
+  /// Incoming call: iPhone-style wide rounded pill with caller photo, decline, and green accept buttons below the camera.
   static NotchGeometry _callPillShape(NotchSettings s) =>
-      s.closed.copyWith(width: s.open.width - 12, height: 76, radius: 38);
+      s.closed.copyWith(width: s.open.width - 12, height: s.closed.height + 2 + 68, radius: 36);
 
   /// Short news: the closed pill, wider (a little taller), still round at the ends.
   static NotchGeometry _wideShape(NotchSettings s) {
@@ -147,12 +159,7 @@ class _NotchStageState extends State<NotchStage> with SingleTickerProviderStateM
       s.closed.copyWith(width: math.min(s.open.width - 28, s.closed.width + 120), radius: s.closed.height / 2);
 
   /// A notification: a banner as wide as the open notch, the camera's band on top, the message under it.
-  static NotchGeometry _bannerShape(NotchSettings s) {
-    final r = _bannerRadius(s);
-    // The icon with the same margin above, below and beside it; the camera fits in beside the text.
-    final h = math.max(s.closed.height + 8, _bannerIcon + 2 * _bannerInset(r));
-    return s.closed.copyWith(width: s.open.width - 28, height: h, radius: r);
-  }
+  static NotchGeometry _bannerShape(NotchSettings s) => bannerShape(s);
 
   void _retarget() {
     final (g, alpha) = _goal();
@@ -364,11 +371,11 @@ class _NotchStageState extends State<NotchStage> with SingleTickerProviderStateM
                                           NotchPalette.forDesign(_design(c), child: _Open(c, p, second, _target)),
                                         )
                                       : p.callPill
-                                      ? _CallPill(c, p)
+                                      ? _CallPill(c, p, c.settings.closed.height + 2)
                                       : p.banner && c.settings.compactBanners
                                       ? _CompactBanner(c, p, c.settings.closed.height, _target.width)
                                       : p.banner
-                                      ? _Banner(c, p, c.settings.closed.height, _bannerInset(_bannerRadius(c.settings)))
+                                      ? _Banner(c, p, bannerCameraBand(c.settings), _bannerInset(_bannerRadius(c.settings)))
                                       : p.wide
                                       ? _Wide(c, p, c.settings.closed.height + 4, _target.width)
                                       : _Closed(c, p, c.settings.closed.height),
@@ -686,14 +693,18 @@ class _Wide extends StatelessWidget {
   Widget build(BuildContext context) {
     final icon = h * 0.7;
     final (name, value) = _words;
-    // Each side of the camera (about as wide as the closed notch is tall) gets half of the rest.
-    final side = (width - h * 1.2) / 2 - icon - 18;
+    final leftPad = (h - icon) / 2;
+    final rightPad = h * 0.5;
+    // Reserve a centred camera zone so neither side overlaps the punch-hole.
+    final cameraHalf = h * 0.65;
+    final leftMax = math.max(0.0, width / 2 - cameraHalf - leftPad - icon - 9);
+    final rightMax = math.max(0.0, width / 2 - cameraHalf - rightPad);
     const style = TextStyle(fontSize: 14, fontWeight: FontWeight.w600);
     return SizedBox(
       height: h,
       child: Padding(
         // Left, the round symbol sits concentric in the round end; right, text needs more room in the curve to look even.
-        padding: EdgeInsets.only(left: (h - icon) / 2, right: h * 0.5),
+        padding: EdgeInsets.only(left: leftPad, right: rightPad),
         child: Row(
           children: [
             SizedBox(
@@ -703,18 +714,18 @@ class _Wide extends StatelessWidget {
             ),
             const SizedBox(width: 9),
             ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: math.max(0, side)),
+              constraints: BoxConstraints(maxWidth: leftMax),
               child: Marquee(name, style: style.copyWith(color: Colors.white)),
             ),
             const Spacer(),
             if (a.kind == ActivityKind.volume)
               SizedBox(
-                width: math.max(0, side + icon - 6),
+                width: math.max(0.0, rightMax - 4),
                 child: _Bar(progress: a.progress ?? 0, color: Colors.white, nothing: c.settings.look == NotchLook.nothing),
               )
             else
             ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: math.max(0, side + icon + 9)),
+              constraints: BoxConstraints(maxWidth: rightMax),
               child: Marquee(value, style: style.copyWith(color: c.accentFor(a))),
             ),
           ],
@@ -735,24 +746,28 @@ class _CompactBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final icon = h * 0.7;
-    // Each side of the camera (about as wide as the notch is tall) gets half of the rest.
-    final side = (width - h * 1.2) / 2 - icon - 12;
+    final leftPad = (h - icon) / 2;
+    final rightPad = h * 0.5;
+    // Reserve a centred camera zone so neither sender nor message overlaps the punch-hole.
+    final cameraHalf = h * 0.65;
+    final leftMax = math.max(0.0, width / 2 - cameraHalf - leftPad - icon - 9);
+    final rightMax = math.max(0.0, width / 2 - cameraHalf - rightPad);
     final text = a.text != null && a.text != a.title ? a.text! : (a.label ?? '');
     return SizedBox(
       height: h,
       child: Padding(
-        padding: EdgeInsets.only(left: (h - icon) / 2, right: h * 0.5),
+        padding: EdgeInsets.only(left: leftPad, right: rightPad),
         child: Row(
           children: [
             SizedBox(width: icon, height: icon, child: _Glyph(c, a, size: icon)),
             const SizedBox(width: 9),
             ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: math.max(0, side)),
+              constraints: BoxConstraints(maxWidth: leftMax),
               child: Marquee(a.title ?? a.label ?? '', style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600)),
             ),
             const Spacer(),
             ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: math.max(0, side + icon + 9)),
+              constraints: BoxConstraints(maxWidth: rightMax),
               child: Marquee(text, style: const TextStyle(color: _dim, fontSize: 13)),
             ),
           ],
@@ -762,8 +777,8 @@ class _CompactBanner extends StatelessWidget {
   }
 }
 
-/// A notification while closed: the picture concentric in the rounded end, the same margin all round, the name with
-/// the source and time at the right end of its line, the message under it.
+/// A notification while closed: the camera's band stays pure black on top, and the picture, sender, source and message
+/// sit strictly below it, concentric with the bottom rounded corners.
 class _Banner extends StatelessWidget {
   final NotchController c;
   final NotchActivity a;
@@ -776,43 +791,37 @@ class _Banner extends StatelessWidget {
     final text = a.text != null && a.text != a.title ? a.text : null;
     final source = [a.label ?? a.kind.label, _ago(a.created)].join(' · ');
     return Padding(
-      // The text keeps a little more room at its end than the picture at its side: the round end curves in there.
-      padding: EdgeInsets.fromLTRB(inset, inset, inset + 8, inset),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      // Top padding clears the camera cutout completely; sides and bottom sit concentric with the rounded corners.
+      padding: EdgeInsets.fromLTRB(inset, band, inset + 6, inset),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           SizedBox(
+            width: _bannerIcon,
             height: _bannerIcon,
-            child: Row(
+            child: _Glyph(c, a, size: _bannerIcon),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SizedBox(
-                  width: _bannerIcon,
-                  height: _bannerIcon,
-                  child: _Glyph(c, a, size: _bannerIcon),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Expanded(
+                      child: Marquee(a.title ?? '', style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600, height: 1.2)),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(source, maxLines: 1, style: const TextStyle(color: _faint, fontSize: 12)),
+                  ],
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.baseline,
-                        textBaseline: TextBaseline.alphabetic,
-                        children: [
-                          Expanded(
-                            child: Marquee(a.title ?? '', style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600, height: 1.2)),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(source, maxLines: 1, style: const TextStyle(color: _faint, fontSize: 12)),
-                        ],
-                      ),
-                      if (text != null)
-                        Marquee(text, style: const TextStyle(color: _dim, fontSize: 13, height: 1.25)),
-                    ],
-                  ),
-                ),
+                if (text != null) ...[
+                  const SizedBox(height: 2),
+                  Marquee(text, style: const TextStyle(color: _dim, fontSize: 13, height: 1.25)),
+                ],
               ],
             ),
           ),
@@ -822,15 +831,17 @@ class _Banner extends StatelessWidget {
   }
 }
 
-/// Incoming call pill (iPhone Dynamic Island style): avatar left, app + caller name, red decline & green accept right.
+/// Incoming call pill (iPhone Dynamic Island style): avatar left, app + caller name, red decline & green accept right,
+/// positioned strictly below the camera band.
 class _CallPill extends StatelessWidget {
   final NotchController c;
   final NotchActivity a;
-  const _CallPill(this.c, this.a);
+  final double band;
+  const _CallPill(this.c, this.a, this.band);
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14),
+        padding: EdgeInsets.fromLTRB(14, band, 14, 12),
         child: Row(
           children: [
             SizedBox(width: 48, height: 48, child: _Glyph(c, a, size: 48)),
@@ -917,8 +928,9 @@ class _Open extends StatelessWidget {
             height: band,
             child: Row(
               children: [
-                // The name fills the line, so the time sits at its right end (a Flexible beside a Spacer left it mid-way).
-                Expanded(
+                // Keep the app name strictly left of the centred camera cutout.
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: math.max(40.0, g.width / 2 - math.max(s.closed.height * 0.65, 22.0) - _inset)),
                   child: nothing
                       ? Marquee(
                           (a.label ?? a.kind.label).toUpperCase(),
@@ -926,7 +938,7 @@ class _Open extends StatelessWidget {
                         )
                       : Marquee(a.label ?? a.kind.label, style: TextStyle(color: NotchPalette.of(context).dim, fontSize: 12.5)),
                 ),
-                const SizedBox(width: 12),
+                const Spacer(),
                 if (nothing) const _RedDot() else _OpenCorner(c, a),
               ],
             ),

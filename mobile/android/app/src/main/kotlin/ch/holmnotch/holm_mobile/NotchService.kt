@@ -4,7 +4,13 @@ import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.app.ActivityOptions
 import android.app.PendingIntent
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothHearingAid
+import android.bluetooth.BluetoothLeAudio
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -734,6 +740,52 @@ class NotchService : AccessibilityService() {
 
     // ───────────── system sources ─────────────
 
+    /** Recent Bluetooth events keyed by "<device>:p|a" to deduplicate multi-profile bursts (e.g. A2DP + HFP). */
+    private val recentBluetooth = mutableMapOf<String, Pair<Boolean, Long>>()
+
+    private fun emitBluetooth(
+        device: BluetoothDevice?,
+        connected: Boolean,
+        profile: Boolean,
+        audioProfile: Boolean = false,
+    ) {
+        val hasPerm = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        val name = if (hasPerm) runCatching { device?.alias ?: device?.name }.getOrNull() else null
+        val address = runCatching { device?.address }.getOrNull()
+        val bonded = if (hasPerm) runCatching { device?.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false) else true
+        val major = if (hasPerm) runCatching { device?.bluetoothClass?.majorDeviceClass }.getOrNull() else null
+        val audio = audioProfile || major == BluetoothClass.Device.Major.AUDIO_VIDEO
+        val phone = major == BluetoothClass.Device.Major.PHONE
+        val bleOnly = if (hasPerm) runCatching { device?.type == BluetoothDevice.DEVICE_TYPE_LE }.getOrDefault(false) else false
+
+        val deviceKey = address ?: name ?: "bt"
+        val now = SystemClock.elapsedRealtime()
+        if (profile) {
+            val prev = recentBluetooth["$deviceKey:p"]
+            if (prev != null && prev.first == connected && now - prev.second < 6_000L) return
+            recentBluetooth["$deviceKey:p"] = connected to now
+        } else {
+            val profilePrev = recentBluetooth["$deviceKey:p"]
+            if (profilePrev != null && profilePrev.first == connected && now - profilePrev.second < 6_000L) return
+            val aclPrev = recentBluetooth["$deviceKey:a"]
+            if (aclPrev != null && aclPrev.first == connected && now - aclPrev.second < 6_000L) return
+            recentBluetooth["$deviceKey:a"] = connected to now
+        }
+        NotchBridge.toNotch(
+            mapOf(
+                "type" to "bluetooth",
+                "connected" to connected,
+                "name" to name,
+                "address" to address,
+                "audio" to audio,
+                "profile" to profile,
+                "bonded" to bonded,
+                "phone" to phone,
+                "bleOnly" to bleOnly,
+            )
+        )
+    }
+
     /** True for the first moments after starting: the state then is what was there, not news to show. */
     private val settling get() = SystemClock.elapsedRealtime() - started < 2500
 
@@ -754,19 +806,40 @@ class NotchService : AccessibilityService() {
                 else -> sendBattery(alert = false)
             }
         }
+        // Active Bluetooth profile connections (headphones, speakers, car audio, hearing aids, HID input devices).
+        receive(IntentFilter().apply {
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHearingAid.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(ACTION_HID_CONNECTION_STATE_CHANGED)
+        }) { intent ->
+            val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+            val prevState = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)
+            if (state == prevState) return@receive
+            // Ignore failed background reconnect attempts (STATE_CONNECTING -> STATE_DISCONNECTED).
+            val connected = when (state) {
+                BluetoothProfile.STATE_CONNECTED -> true
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (prevState != BluetoothProfile.STATE_CONNECTED) return@receive
+                    false
+                }
+                else -> return@receive
+            }
+            val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            val isAudioProfile = intent.action != ACTION_HID_CONNECTION_STATE_CHANGED
+            emitBluetooth(device, connected = connected, profile = true, audioProfile = isAudioProfile)
+        }
+        // Raw ACL link events (filtered on the Dart side according to the user's Bluetooth alert setting).
         receive(IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }) { intent ->
             val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-            val name = if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED)
-                runCatching { device?.alias ?: device?.name }.getOrNull() else null
-            // Headphones (audio), not a watch or a car's phone link: they get the earbuds activity.
-            val audio = runCatching {
-                device?.bluetoothClass?.majorDeviceClass == android.bluetooth.BluetoothClass.Device.Major.AUDIO_VIDEO
-            }.getOrDefault(false)
-            NotchBridge.toNotch(
-                mapOf("type" to "bluetooth", "connected" to (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED), "name" to name, "audio" to audio)
+            emitBluetooth(
+                device,
+                connected = (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED),
+                profile = false,
             )
         }
         // Headphones say how full they are a moment after connecting (and when it changes).
@@ -933,6 +1006,8 @@ class NotchService : AccessibilityService() {
         /** BluetoothDevice.ACTION_BATTERY_LEVEL_CHANGED and its extra (hidden from the SDK, sent to everyone). */
         const val ACTION_BATTERY_LEVEL = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
         const val EXTRA_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
+        /** BluetoothHidHost.ACTION_CONNECTION_STATE_CHANGED (hidden from the SDK, broadcast for BT keyboards/mice/controllers). */
+        const val ACTION_HID_CONNECTION_STATE_CHANGED = "android.bluetooth.input.profile.action.CONNECTION_STATE_CHANGED"
         /** AudioManager.VOLUME_CHANGED_ACTION and its stream extra (hidden from the SDK, sent to everyone). */
         const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         const val EXTRA_VOLUME_STREAM = "android.media.EXTRA_VOLUME_STREAM_TYPE"

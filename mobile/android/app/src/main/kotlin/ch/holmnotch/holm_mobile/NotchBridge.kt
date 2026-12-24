@@ -176,6 +176,8 @@ object NotchBridge {
                     "notifications" to isListenerOn(context),
                     "popupsAllowed" to canHidePopups(context),
                     "popupsHidden" to wantsPopupsHidden(context),
+                    "samsung" to isSamsung(),
+                    "samsungBriefPopups" to isSamsungBriefPopupsOn(context),
                     "camera" to camera(context),
                 )
             )
@@ -290,6 +292,14 @@ object NotchBridge {
     // ───────────── Android's own pop-ups ─────────────
 
     private const val HEADS_UP = "heads_up_notifications_enabled"
+    private const val SAMSUNG_EDGE_LIGHTING = "edge_lighting"
+
+    fun isSamsung(): Boolean = android.os.Build.MANUFACTURER.equals("samsung", ignoreCase = true)
+
+    fun isSamsungBriefPopupsOn(context: Context): Boolean =
+        isSamsung() && runCatching {
+            Settings.System.getInt(context.contentResolver, SAMSUNG_EDGE_LIGHTING, 0) != 0
+        }.getOrDefault(false)
 
     fun canHidePopups(context: Context) =
         context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
@@ -300,6 +310,7 @@ object NotchBridge {
     /**
      * Android's pop-ups off while the notch runs and the person asked for it; back on otherwise. Only what Holm itself
      * switched off is switched back on, so a choice made in Android's settings stays.
+     * On Samsung One UI, also attempts best-effort toggling of `edge_lighting` (Brief pop-ups ignore heads_up_notifications_enabled).
      */
     fun applyPopups(context: Context, notchRunning: Boolean) {
         if (!canHidePopups(context)) return
@@ -313,6 +324,17 @@ object NotchBridge {
             } else if (!hide && prefs.getBoolean("popupsOffByHolm", false)) {
                 Settings.Global.putInt(resolver, HEADS_UP, 1)
                 prefs.edit().putBoolean("popupsOffByHolm", false).apply()
+            }
+        }
+        if (isSamsung()) {
+            runCatching {
+                if (hide && Settings.System.getInt(resolver, SAMSUNG_EDGE_LIGHTING, 0) != 0) {
+                    Settings.System.putInt(resolver, SAMSUNG_EDGE_LIGHTING, 0)
+                    prefs.edit().putBoolean("edgeLightingOffByHolm", true).apply()
+                } else if (!hide && prefs.getBoolean("edgeLightingOffByHolm", false)) {
+                    Settings.System.putInt(resolver, SAMSUNG_EDGE_LIGHTING, 1)
+                    prefs.edit().putBoolean("edgeLightingOffByHolm", false).apply()
+                }
             }
         }
     }
