@@ -604,35 +604,87 @@ void main() {
   });
 
   group('notification banner camera clearance', () {
-    test('bannerShape reserves camera cutout height above content', () {
-      const s = NotchSettings(closed: NotchGeometry(width: 124, height: 40, radius: 20, y: 12));
-      final band = bannerCameraBand(s);
+    test('bannerShape preserves compact concentric height without pushing content down', () {
+      const s = NotchSettings(closed: NotchGeometry(width: 124, height: 34, radius: 17, y: 10));
       final g = bannerShape(s);
-      expect(band, greaterThan(s.closed.height));
       expect(g.y, s.closed.y);
-      expect(g.height, greaterThan(band + 40));
+      expect(g.width, s.open.width - 28);
+      expect(g.height, 76.0);
+      expect(g.radius, 38.0);
+      expect(bannerCameraHalf(s), closeTo(22.1, 0.01));
     });
 
-    testWidgets('notification banner renders title and message strictly below camera cutout', (tester) async {
-      const s = NotchSettings(closed: NotchGeometry(width: 124, height: 38, radius: 19, y: 10));
+    testWidgets('notification banner clips long title left of camera and source right of camera with Marquee', (tester) async {
+      const s = NotchSettings(closed: NotchGeometry(width: 124, height: 34, radius: 17, y: 10));
       final c = NotchController()..setSettings(s);
+      const longTitle = 'Maximilian Mustermann Super Langer Name';
+      const longApp = 'Super Langes Benachrichtigungs Programm';
       c.handle({
-        ...notification('wa1', pkg: 'com.whatsapp'),
-        'title': 'Lena',
+        ...notification('wa1', pkg: 'com.example.longapp'),
+        'app': longApp,
+        'title': longTitle,
         'text': 'Bist du gleich da?',
       });
       await tester.pumpWidget(
         Directionality(
           textDirection: TextDirection.ltr,
-          child: SizedBox(width: 400, height: 220, child: NotchStage(c)),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(width: 400, height: 220, child: NotchStage(c)),
+          ),
         ),
       );
       await tester.pump(const Duration(milliseconds: 600));
-      final cameraBottom = s.closed.y + s.closed.height;
-      final titleTop = tester.getTopLeft(find.text('Lena')).dy;
+      final centerX = 200.0 + s.closed.x;
+      final cameraHalf = bannerCameraHalf(s);
+
+      // Both title (left of camera) and source (right of camera) use Marquee clipping boxes strictly outside the camera.
+      final titleMarquee = find.ancestor(of: find.text(longTitle), matching: find.byType(ClipRect)).first;
+      final sourceFinder = find.textContaining(longApp);
+      final sourceMarquee = find.ancestor(of: sourceFinder, matching: find.byType(ClipRect)).first;
+
+      final titleRect = tester.getRect(titleMarquee);
+      final sourceRect = tester.getRect(sourceMarquee);
+      expect(titleRect.right, lessThanOrEqualTo(centerX - cameraHalf + 0.5));
+      expect(sourceRect.left, greaterThanOrEqualTo(centerX + cameraHalf - 0.5));
+
+      // Message line sits cleanly below the camera cutout while keeping the compact banner height.
       final bodyTop = tester.getTopLeft(find.text('Bist du gleich da?')).dy;
-      expect(titleTop, greaterThanOrEqualTo(cameraBottom));
-      expect(bodyTop, greaterThan(titleTop));
+      expect(bodyTop, greaterThanOrEqualTo(s.closed.y + s.closed.height));
+      c.dispose();
+    });
+
+    testWidgets('compact notification banner breaks sender left and message right of camera', (tester) async {
+      const s = NotchSettings(
+        closed: NotchGeometry(width: 124, height: 34, radius: 17, y: 10),
+        compactBanners: true,
+      );
+      final c = NotchController()..setSettings(s);
+      const longTitle = 'Sehr Langer Absendername';
+      const longText = 'Eine sehr lange Nachricht fuer die rechte Seite';
+      c.handle({
+        ...notification('wa2', pkg: 'com.whatsapp'),
+        'app': 'WhatsApp',
+        'title': longTitle,
+        'text': longText,
+      });
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(width: 400, height: 220, child: NotchStage(c)),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      final centerX = 200.0 + s.closed.x;
+      final cameraHalf = bannerCameraHalf(s);
+
+      final titleClip = find.ancestor(of: find.text(longTitle), matching: find.byType(ClipRect)).first;
+      final bodyClip = find.ancestor(of: find.text(longText), matching: find.byType(ClipRect)).first;
+      expect(tester.getRect(titleClip).right, lessThanOrEqualTo(centerX - cameraHalf + 0.5));
+      expect(tester.getRect(bodyClip).left, greaterThanOrEqualTo(centerX + cameraHalf - 0.5));
       c.dispose();
     });
   });

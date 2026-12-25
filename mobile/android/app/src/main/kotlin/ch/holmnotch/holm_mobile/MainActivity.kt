@@ -51,13 +51,6 @@ class MainActivity : FlutterActivity() {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     result.success(null)
                 }
-                "openNotificationSettings" -> {
-                    val intent = Intent(Settings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { startActivity(intent) }.onFailure {
-                        runCatching { startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                    }
-                    result.success(null)
-                }
                 "bluetoothAllowed" -> result.success(
                     checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED)
                 "hasPermission" -> result.success(permissionFor(call.arguments as? String)?.let {

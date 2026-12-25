@@ -48,21 +48,21 @@ double openHeight(NotchSettings s, NotchActivity a, NotchActivity? second, [Notc
 
 final _noController = NotchController();
 
-/// A notification banner's icon, and its corner: the icon sits concentric in the bottom rounded corner, so its margin
-/// to the side and to the bottom is the corner's radius less its own.
-const _bannerIcon = 36.0;
-const _bannerContentHeight = 40.0;
-double _bannerRadius(NotchSettings s) => math.max(_bannerIcon / 2 + 10, math.min(s.open.radius, 36.0));
-double _bannerInset(double radius) => math.max(12.0, radius - _bannerIcon / 2);
+/// A notification banner's icon, and its corner: the icon sits concentric in the rounded corner, so its margin to the
+/// side and to the bottom is the corner's radius less its own.
+const _bannerIcon = 34.0;
+double _bannerRadius(NotchSettings s) => math.max(_bannerIcon / 2 + 10, math.min(s.open.radius, 40.0));
+double _bannerInset(double radius) => radius - _bannerIcon / 2;
 
-/// Top clearance inside a notification banner so its icon and text always sit strictly below the camera cutout.
-double bannerCameraBand(NotchSettings s) => s.closed.height + 4.0;
+/// Half-width of the centred camera exclusion zone inside banners, wide pills, call pills and the open top bar.
+double bannerCameraHalf(NotchSettings s) => math.max(s.closed.height * 0.65, 22.0);
 
-/// Banner geometry for a peeking notification: wide card whose content row starts strictly below [bannerCameraBand].
+/// Banner geometry for a peeking notification: compact concentric rounded pill where top-row text breaks left and
+/// right of the camera cutout with Marquee scrolling.
 NotchGeometry bannerShape(NotchSettings s) {
   final r = _bannerRadius(s);
-  final inset = _bannerInset(r);
-  final h = bannerCameraBand(s) + _bannerContentHeight + inset;
+  // The icon with the same margin above, below and beside it; text on the camera's line breaks left and right of it.
+  final h = math.max(s.closed.height + 8, _bannerIcon + 2 * _bannerInset(r));
   return s.closed.copyWith(width: s.open.width - 28, height: h, radius: r);
 }
 
@@ -143,9 +143,9 @@ class _NotchStageState extends State<NotchStage> with SingleTickerProviderStateM
     return (closed, 1);
   }
 
-  /// Incoming call: iPhone-style wide rounded pill with caller photo, decline, and green accept buttons below the camera.
+  /// Incoming call: iPhone-style wide rounded pill with caller photo, decline, and green accept buttons.
   static NotchGeometry _callPillShape(NotchSettings s) =>
-      s.closed.copyWith(width: s.open.width - 12, height: s.closed.height + 2 + 68, radius: 36);
+      s.closed.copyWith(width: s.open.width - 12, height: 76, radius: 38);
 
   /// Short news: the closed pill, wider (a little taller), still round at the ends.
   static NotchGeometry _wideShape(NotchSettings s) {
@@ -371,11 +371,11 @@ class _NotchStageState extends State<NotchStage> with SingleTickerProviderStateM
                                           NotchPalette.forDesign(_design(c), child: _Open(c, p, second, _target)),
                                         )
                                       : p.callPill
-                                      ? _CallPill(c, p, c.settings.closed.height + 2)
+                                      ? _CallPill(c, p, bannerCameraHalf(c.settings), _target.width)
                                       : p.banner && c.settings.compactBanners
                                       ? _CompactBanner(c, p, c.settings.closed.height, _target.width)
                                       : p.banner
-                                      ? _Banner(c, p, bannerCameraBand(c.settings), _bannerInset(_bannerRadius(c.settings)))
+                                      ? _Banner(c, p, bannerCameraHalf(c.settings), _bannerInset(_bannerRadius(c.settings)), _target.width)
                                       : p.wide
                                       ? _Wide(c, p, c.settings.closed.height + 4, _target.width)
                                       : _Closed(c, p, c.settings.closed.height),
@@ -696,7 +696,7 @@ class _Wide extends StatelessWidget {
     final leftPad = (h - icon) / 2;
     final rightPad = h * 0.5;
     // Reserve a centred camera zone so neither side overlaps the punch-hole.
-    final cameraHalf = h * 0.65;
+    final cameraHalf = math.max(h * 0.65, 22.0);
     final leftMax = math.max(0.0, width / 2 - cameraHalf - leftPad - icon - 9);
     final rightMax = math.max(0.0, width / 2 - cameraHalf - rightPad);
     const style = TextStyle(fontSize: 14, fontWeight: FontWeight.w600);
@@ -749,7 +749,7 @@ class _CompactBanner extends StatelessWidget {
     final leftPad = (h - icon) / 2;
     final rightPad = h * 0.5;
     // Reserve a centred camera zone so neither sender nor message overlaps the punch-hole.
-    final cameraHalf = h * 0.65;
+    final cameraHalf = math.max(h * 0.65, 22.0);
     final leftMax = math.max(0.0, width / 2 - cameraHalf - leftPad - icon - 9);
     final rightMax = math.max(0.0, width / 2 - cameraHalf - rightPad);
     final text = a.text != null && a.text != a.title ? a.text! : (a.label ?? '');
@@ -777,22 +777,30 @@ class _CompactBanner extends StatelessWidget {
   }
 }
 
-/// A notification while closed: the camera's band stays pure black on top, and the picture, sender, source and message
-/// sit strictly below it, concentric with the bottom rounded corners.
+/// A notification while closed: the picture concentric in the rounded end, the same margin all round; on the top line
+/// the sender breaks left of the camera and the app/time right of it (each scrolling with [Marquee] when needed), with
+/// the message underneath.
 class _Banner extends StatelessWidget {
   final NotchController c;
   final NotchActivity a;
-  final double band;
+  final double cameraHalf;
   final double inset;
-  const _Banner(this.c, this.a, this.band, this.inset);
+  final double width;
+  const _Banner(this.c, this.a, this.cameraHalf, this.inset, this.width);
 
   @override
   Widget build(BuildContext context) {
     final text = a.text != null && a.text != a.title ? a.text : null;
     final source = [a.label ?? a.kind.label, _ago(a.created)].join(' · ');
+    final rightPad = inset + 8;
+    final contentStart = inset + _bannerIcon + 12;
+    final available = math.max(0.0, width - contentStart - rightPad);
+    final leftMax = math.min(available, math.max(0.0, width / 2 - cameraHalf - contentStart));
+    final rightMax = math.min(math.max(0.0, available - leftMax), math.max(0.0, width / 2 - cameraHalf - rightPad));
+    final vPad = math.min(inset, 12.0);
     return Padding(
-      // Top padding clears the camera cutout completely; sides and bottom sit concentric with the rounded corners.
-      padding: EdgeInsets.fromLTRB(inset, band, inset + 6, inset),
+      // The text keeps a little more room at its end than the picture at its side: the round end curves in there.
+      padding: EdgeInsets.fromLTRB(inset, vPad, rightPad, vPad),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
@@ -808,20 +816,27 @@ class _Banner extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Row(
-                  crossAxisAlignment: CrossAxisAlignment.baseline,
-                  textBaseline: TextBaseline.alphabetic,
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Expanded(
-                      child: Marquee(a.title ?? '', style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600, height: 1.2)),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: leftMax),
+                      child: Marquee(
+                        a.title ?? '',
+                        style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600, height: 1.2),
+                      ),
                     ),
-                    const SizedBox(width: 10),
-                    Text(source, maxLines: 1, style: const TextStyle(color: _faint, fontSize: 12)),
+                    const Spacer(),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: rightMax),
+                      child: Marquee(
+                        source,
+                        style: const TextStyle(color: _faint, fontSize: 12, height: 1.2),
+                      ),
+                    ),
                   ],
                 ),
-                if (text != null) ...[
-                  const SizedBox(height: 2),
+                if (text != null)
                   Marquee(text, style: const TextStyle(color: _dim, fontSize: 13, height: 1.25)),
-                ],
               ],
             ),
           ),
@@ -831,67 +846,72 @@ class _Banner extends StatelessWidget {
   }
 }
 
-/// Incoming call pill (iPhone Dynamic Island style): avatar left, app + caller name, red decline & green accept right,
-/// positioned strictly below the camera band.
+/// Incoming call pill (iPhone Dynamic Island style): avatar left, app + caller name, red decline & green accept right.
+/// Keeps the top label strictly left of the camera cutout without inflating the pill height.
 class _CallPill extends StatelessWidget {
   final NotchController c;
   final NotchActivity a;
-  final double band;
-  const _CallPill(this.c, this.a, this.band);
+  final double cameraHalf;
+  final double width;
+  const _CallPill(this.c, this.a, this.cameraHalf, this.width);
 
   @override
-  Widget build(BuildContext context) => Padding(
-        padding: EdgeInsets.fromLTRB(14, band, 14, 12),
-        child: Row(
-          children: [
-            SizedBox(width: 48, height: 48, child: _Glyph(c, a, size: 48)),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
+  Widget build(BuildContext context) {
+    final labelMax = math.max(0.0, width / 2 - cameraHalf - (14 + 48 + 12));
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: Row(
+        children: [
+          SizedBox(width: 48, height: 48, child: _Glyph(c, a, size: 48)),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: labelMax),
+                  child: Marquee(
                     a.label ?? 'Phone',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(color: _dim, fontSize: 12, height: 1.15),
                   ),
-                  const SizedBox(height: 2),
-                  Marquee(
-                    a.title ?? 'Incoming call',
-                    style: const TextStyle(color: Colors.white, fontSize: 16.5, fontWeight: FontWeight.w600, height: 1.2),
-                  ),
-                ],
-              ),
+                ),
+                const SizedBox(height: 2),
+                Marquee(
+                  a.title ?? 'Incoming call',
+                  style: const TextStyle(color: Colors.white, fontSize: 16.5, fontWeight: FontWeight.w600, height: 1.2),
+                ),
+              ],
             ),
-            const SizedBox(width: 10),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => c.callAction(a, 'decline'),
-              child: Container(
-                width: 44,
-                height: 44,
-                decoration: const BoxDecoration(color: Color(0xFFFF453A), shape: BoxShape.circle),
-                alignment: Alignment.center,
-                child: const Icon(Icons.call_end_rounded, color: Colors.white, size: 22),
-              ),
+          ),
+          const SizedBox(width: 10),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => c.callAction(a, 'decline'),
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: const BoxDecoration(color: Color(0xFFFF453A), shape: BoxShape.circle),
+              alignment: Alignment.center,
+              child: const Icon(Icons.call_end_rounded, color: Colors.white, size: 22),
             ),
-            const SizedBox(width: 10),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => c.callAction(a, 'answer'),
-              child: Container(
-                width: 44,
-                height: 44,
-                decoration: const BoxDecoration(color: Color(0xFF30D158), shape: BoxShape.circle),
-                alignment: Alignment.center,
-                child: const Icon(Icons.call_rounded, color: Colors.white, size: 22),
-              ),
+          ),
+          const SizedBox(width: 10),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => c.callAction(a, 'answer'),
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: const BoxDecoration(color: Color(0xFF30D158), shape: BoxShape.circle),
+              alignment: Alignment.center,
+              child: const Icon(Icons.call_rounded, color: Colors.white, size: 22),
             ),
-          ],
-        ),
-      );
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// Extracts short ETA like "7 min" from a Google Maps navigation notification.

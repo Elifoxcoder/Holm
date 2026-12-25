@@ -665,8 +665,6 @@ class _NotchPageState extends State<NotchPage> with WidgetsBindingObserver {
         _Popups(
           allowed: _status['popupsAllowed'] == true,
           hidden: _status['popupsHidden'] == true,
-          samsung: _status['samsung'] == true,
-          samsungBriefPopups: _status['samsungBriefPopups'] == true,
           shizuku: _shizuku,
           onChanged: (v) async {
             await NotchLink.hidePopups(v);
@@ -1037,25 +1035,20 @@ class _PhoneTop extends StatelessWidget {
 /// can't ask for: it is given once with a command on a computer.
 class _Popups extends StatelessWidget {
   static const command = 'adb shell pm grant ch.holmnotch.holm_mobile android.permission.WRITE_SECURE_SETTINGS';
-  static const samsungCommand = 'adb shell settings put system edge_lighting 0';
-  final bool allowed, hidden, samsung, samsungBriefPopups;
+  final bool allowed, hidden;
   final String shizuku;
   final ValueChanged<bool> onChanged;
   final VoidCallback onShizuku;
   const _Popups({
     required this.allowed,
     required this.hidden,
-    this.samsung = false,
-    this.samsungBriefPopups = false,
     required this.shizuku,
     required this.onChanged,
     required this.onShizuku,
   });
 
   @override
-  Widget build(BuildContext context) {
-    final de = Localizations.localeOf(context).languageCode == 'de';
-    return HolmCard(
+  Widget build(BuildContext context) => HolmCard(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1079,75 +1072,6 @@ class _Popups extends StatelessWidget {
             Switch(value: allowed && hidden, onChanged: allowed ? onChanged : null),
           ],
         ),
-        if (allowed && hidden && samsung) ...[
-          const SizedBox(height: 12),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: HolmColors.background,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: samsungBriefPopups ? const Color(0x66FF9F0A) : HolmColors.line),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      samsungBriefPopups ? Icons.warning_amber_rounded : Icons.info_outline_rounded,
-                      size: 18,
-                      color: samsungBriefPopups ? const Color(0xFFFF9F0A) : HolmColors.dim,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        de
-                            ? (samsungBriefPopups ? 'Samsung One UI „Kurz“-Pop-ups aktiv' : 'Hinweis für Samsung One UI')
-                            : (samsungBriefPopups ? 'Samsung One UI “Brief” pop-ups active' : 'Samsung One UI tip'),
-                        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  de
-                      ? 'One UI ignoriert Androids heads_up-Flag bei „Kurz“-Pop-ups (Edge Lighting) für Apps wie WhatsApp oder Snapchat. '
-                        'Stelle unter Einstellungen › Benachrichtigungen › Stil für Benachrichtigungs-Pop-up auf „Detailliert“ um (oder deaktiviere „Als Pop-up anzeigen“ pro App-Kategorie).'
-                      : 'One UI ignores Android’s heads_up flag for “Brief” pop-ups (Edge Lighting) on apps like WhatsApp or Snapchat. '
-                        'Switch Settings › Notifications › Notification pop-up style to “Detailed” (or turn off “Show as pop-up” per app category).',
-                  style: const TextStyle(color: HolmColors.dim, fontSize: 12.5),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    PillButton(
-                      de ? 'Benachrichtigungen öffnen' : 'Open notifications',
-                      icon: Icons.notifications_outlined,
-                      primary: false,
-                      onPressed: NotchLink.openNotificationSettings,
-                    ),
-                    if (samsungBriefPopups)
-                      PillButton(
-                        de ? 'ADB-Befehl kopieren' : 'Copy ADB command',
-                        icon: Icons.copy_rounded,
-                        primary: false,
-                        onPressed: () {
-                          Clipboard.setData(const ClipboardData(text: samsungCommand));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text(de ? 'Samsung-ADB-Befehl kopiert' : 'Samsung ADB command copied')),
-                          );
-                        },
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
         if (!allowed) ...[
           const SizedBox(height: 12),
           Text(
@@ -1182,7 +1106,6 @@ class _Popups extends StatelessWidget {
       ],
     ),
   );
-  }
 }
 
 class _Permission extends StatelessWidget {
