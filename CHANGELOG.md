@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.10.4 – 2027-01-01
+
+### Added
+
+- **Settings sidebar search (upstream Holm sync):** Added a search box to the Settings sidebar that finds switches and pages live, highlights matched terms, dims non-matching pages, and syncs toggled search results directly with staged settings while keeping hidden/secret switches out of results until revealed (merged from `ademerci/Holm` PR #66).
+
 ## 2.10.3 – 2026-12-20
 
 ### Added
